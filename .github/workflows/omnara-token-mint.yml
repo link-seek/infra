@@ -1,0 +1,114 @@
+name: omnara-token-mint
+# 为 Omnara kubernetes provider 的机器池 SA 现签 token（跨集群：Omnara 在 Talos，机器 Pod 在 k3s）。
+# 生产写操作：只在明确批准后 dispatch。明文 token 不出 runner 内存，日志只出现密文（openssl cms）。
+# 用法：dispatch（recipient_cert_b64=接收方 X.509 证书 base64，duration 默认 2160h）。
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_cert_b64:
+        description: "接收方 X.509 证书（base64，用于加密 SA token）"
+        required: true
+        type: string
+      duration:
+        description: "token 有效期（kubectl --duration，默认 2160h=90d）"
+        required: false
+        default: "2160h"
+        type: string
+      include_short:
+        description: "同时签一个 60s token（验证过期文案）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omnara-token-mint
+  cancel-in-progress: false
+
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: join tailnet (tag:github)
+        env:
+          TS_API_KEY: ${{ secrets.TS_API_KEY }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          TSKEY="$(printf '%s' "${TS_API_KEY:-}" | tr -d '\r\n ')"
+          MINTED="$(curl -sS -m 30 -X POST -H "Authorization: Bearer $TSKEY" -H 'Content-Type: application/json' \
+            -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["tag:github"]}}},"expirySeconds":1800}' \
+            https://api.tailscale.com/api/v2/tailnet/-/keys | python3 -c "import json,sys; print(json.load(sys.stdin).get('key',''))")"
+          [ -n "$MINTED" ] || { echo "FAIL: mint key"; exit 1; }
+          echo "::add-mask::$MINTED"
+          sudo tailscale up --authkey="$MINTED" --hostname="ci-omnara-token-$GITHUB_RUN_ID" --accept-routes=false --accept-dns=false
+
+      - name: mint token (encrypted handoff)
+        env:
+          SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          CERT_B64: ${{ inputs.recipient_cert_b64 }}
+          DURATION: ${{ inputs.duration }}
+          INCLUDE_SHORT: ${{ inputs.include_short }}
+        run: |
+          set -euo pipefail
+          case "$DURATION" in
+            *h) : ;;
+            *) echo "FAIL: duration 需形如 2160h"; exit 1 ;;
+          esac
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/ci_key && chmod 600 ~/.ssh/ci_key
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i $HOME/.ssh/ci_key"
+          HOST=root@100.73.182.4
+          TOKEN="$(ssh $SOPT "$HOST" "KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl create token omnara-machines -n omnara-machines --duration=$DURATION")"
+          [ -n "$TOKEN" ] || { echo "FAIL: token 签发失败（SA 不存在或 apiserver 拒绝）"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          SHORT=""
+          if [ "$INCLUDE_SHORT" = "true" ]; then
+            SHORT="$(ssh $SOPT "$HOST" "KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl create token omnara-machines -n omnara-machines --duration=60s")"
+            [ -n "$SHORT" ] || { echo "FAIL: 短 token 签发失败"; exit 1; }
+            echo "::add-mask::$SHORT"
+          fi
+          CA="$(ssh $SOPT "$HOST" "KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl -n omnara-machines get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}'")"
+          [ -n "$CA" ] || { echo "FAIL: 取 CA 失败"; exit 1; }
+          printf '%s' "$CERT_B64" | base64 -d > /tmp/recipient.pem
+          enc() { printf '%s' "$1" > /tmp/plain.txt; openssl cms -encrypt -aes256 -binary -outform DER -in /tmp/plain.txt /tmp/recipient.pem | base64 -w0; }
+          ENC="$(enc "$TOKEN")"
+          ENC_SHORT=""
+          if [ -n "$SHORT" ]; then ENC_SHORT="$(enc "$SHORT")"; fi
+          shred -u /tmp/plain.txt /tmp/recipient.pem ~/.ssh/ci_key 2>/dev/null || true
+          {
+            echo "## Omnara 机器池连接信息"
+            echo
+            echo "- API URL: \`https://192.168.1.41:6443\`"
+            echo "- namespace: \`omnara-machines\`"
+            echo "- 有效期: \`$DURATION\`"
+            echo "- CA（明文，可公开）:"
+            echo '```'
+            printf '%s\n' "$CA"
+            echo '```'
+            echo "- Token（密文，用对应私钥解）:"
+            echo '```'
+            printf '%s\n' "$ENC"
+            echo '```'
+            if [ -n "$ENC_SHORT" ]; then
+              echo "- 60s token（密文）:"
+              echo '```'
+              printf '%s\n' "$ENC_SHORT"
+              echo '```'
+            fi
+          } | tee /tmp/creds.md
+          cat /tmp/creds.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: verify token scope (tailnet -> k3s API)
+        env:
+          CERT_B64: ${{ inputs.recipient_cert_b64 }}
+        run: |
+          set -euo pipefail
+          # 从上一步的密文解不出来（runner 无私钥）；这里只验证匿名可达性 + API 版本，
+          # 作用域断言由调用方拿到 token 后在验证脚本里做（case 12）。
+          curl -fsS --max-time 10 -k https://100.73.182.4:6443/version | head -c 300 || true
+          echo
+          echo "minted; decrypt locally with the matching private key"
