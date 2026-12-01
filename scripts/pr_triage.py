@@ -175,13 +175,11 @@ def classify(files: list[dict], rules: Rules) -> dict:
                 "reasons": reasons or [f"{len(names)} 个文件均为白名单路径"],
                 "action": "auto-approve",
             }
-        return {
-            "tier": "L1",
-            "verdict": "CANNOT_JUDGE",
-            "effects": ["unknown"],
-            "reasons": reasons,
-            "action": "human",
-        }
+        # 看起来是「只改引用」但其实不是：交给模型判效果，别一刀切转人工
+        if any("patch 缺失" in r for r in reasons):
+            return {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": ["unknown"],
+                    "reasons": reasons, "action": "human"}
+        return {"tier": "L1", "verdict": "PENDING_AI", "effects": [], "reasons": reasons, "action": "judge"}
 
     # 4) 其余交给模型
     return {"tier": "L1", "verdict": "PENDING_AI", "effects": [], "reasons": [], "action": "judge"}
@@ -211,7 +209,9 @@ PROMPT = """你是 PR 分流器。只判断「这个 PR 的改动效果属于哪
 2. 工作负载必须有 resources.requests/limits
 3. 不得出现 hostPath / privileged / hostNetwork
 4. 不得把白名单外的 registry 写进清单
-5. env 的值必须是 ${VAR} 引用，不得是字面量
+5. 不得出现明文凭据：密码、token、私钥（BEGIN PRIVATE KEY）、ghp_/gho_/sk-/AKIA 前缀、
+   或 32 位以上随机串。普通配置字面量（team、1、http://...、日志级别）**不算**凭据。
+6. 新增 env 允许；但如果 env 值看起来是凭据、或新增 secretKeyRef 指向明显不存在的 Secret，则 BLOCK。
 
 输出严格 JSON，不要 markdown：
 {"verdict":"CLEAN|BLOCK","effects":["..."],"reasons":["file:line 说明"],"confidence":0.0-1.0}
@@ -249,10 +249,12 @@ def llm_judge(files: list[dict], rules: Rules, model: str, base: str, key: str) 
     return json.loads(m.group(0))
 
 
-def apply_ai_verdict(ai: dict, rules: Rules) -> dict:
+def apply_ai_verdict(ai: dict, rules: Rules, hint: list[str] | None = None) -> dict:
     effects = [e for e in (ai.get("effects") or []) if isinstance(e, str)]
     verdict = (ai.get("verdict") or "").upper()
     reasons = [str(r)[:200] for r in (ai.get("reasons") or [])][:6]
+    if hint:
+        reasons = [f"规则线索：{h}" for h in hint] + reasons
     denied = sorted(set(effects) & rules.denied_effects) or sorted(set(effects) - rules.allowed_effects)
     if denied or verdict != "CLEAN":
         return {"tier": "L1", "verdict": "HUMAN", "effects": effects, "action": "human",
@@ -306,6 +308,18 @@ def upsert_comment(repo: str, pr: int, body: str) -> None:
 
 # --------------------------------------------------------------------------- 主流程
 
+def model_config(model_env: str | None) -> tuple[str, str]:
+    """OPENCODE_MODEL 是 JSON（cli/apiBase/fallback），也接受纯字符串。"""
+    raw = (model_env or "").strip()
+    if raw.startswith("{"):
+        try:
+            cfg = json.loads(raw)
+            return (cfg.get("cli") or cfg.get("model") or ""), (cfg.get("apiBase") or "")
+        except Exception:  # noqa: BLE001
+            return "", ""
+    return raw, ""
+
+
 def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: str | None) -> dict:
     import yaml  # 只在真正跑的时候需要
 
@@ -315,9 +329,11 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
 
     if result["action"] == "judge":
         key = os.environ.get("OPENCODE_API_KEY") or os.environ.get("LITELLM_API_KEY") or ""
-        base = os.environ.get("TRIAGE_LLM_BASE_URL") or os.environ.get("LITELLM_BASE_URL") \
-            or "https://opencode.ai/inference/go/openai/v1"
-        mdl = (model or os.environ.get("TRIAGE_MODEL") or "beam-free")
+        mdl, cfg_base = model_config(model or os.environ.get("TRIAGE_MODEL"))
+        base = (os.environ.get("TRIAGE_LLM_BASE_URL") or cfg_base
+                or os.environ.get("LITELLM_BASE_URL")
+                or "https://opencode.ai/inference/go/openai/v1")
+        mdl = mdl or "beam-free"
         if mdl.startswith("opencode-go/"):
             mdl = mdl.split("/", 1)[1]
         if not key:
@@ -325,7 +341,8 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
                       "reasons": ["缺少模型凭据（OPENCODE_API_KEY/LITELLM_API_KEY），fail-closed"]}
         else:
             try:
-                result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules)
+                hint = result.get("reasons") if result.get("verdict") == "PENDING_AI" else None
+                result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
             except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
                 result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
                           "reasons": [f"模型判定失败，fail-closed：{type(exc).__name__}: {exc}"[:300]]}
@@ -367,13 +384,13 @@ def selftest() -> int:
         ("helm tag only", [f("clusters/k3s/helmrelease-x.yaml",
                              patch='-      tag: 1.0\n+      tag: 1.1')], "L0", "CLEAN"),
         ("helm adds env", [f("clusters/k3s/helmrelease-x.yaml",
-                             patch='+      env:\n+        - name: X')], "L1", "CANNOT_JUDGE"),
+                             patch='+      env:\n+        - name: X')], "L1", "PENDING_AI"),
         ("workflow", [f(".github/workflows/x.yml", patch="+on: push")], "L2", "HUMAN"),
         ("kyverno", [f("k8s/kyverno-policies/p.yaml", patch="+x")], "L2", "HUMAN"),
         ("rbac", [f("clusters/k3s/rbac-agents.yaml", patch="+x")], "L2", "HUMAN"),
         ("acl", [f("acl/policy.hujson", patch="+x")], "L2", "HUMAN"),
         ("oversize", [f("docs/%d.md" % i, patch="+x") for i in range(4)], "L1", "HUMAN"),
-        ("deleted helmrelease", [f("clusters/k3s/helmrelease-x.yaml", status="removed")], "L1", "CANNOT_JUDGE"),
+        ("deleted helmrelease", [f("clusters/k3s/helmrelease-x.yaml", status="removed")], "L1", "PENDING_AI"),
         ("binary patch", [f("clusters/k3s/git-docker-images.yaml", patch=None)], "L1", "CANNOT_JUDGE"),
         ("mixed docs+script", [f("docs/a.md", patch="+x"), f("scripts/new.sh", patch="+#!/bin/sh")], "L1", "PENDING_AI"),
         ("empty pr", [], "L1", "CANNOT_JUDGE"),
