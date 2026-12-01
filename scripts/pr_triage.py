@@ -194,10 +194,11 @@ PROMPT = """你是 PR 分流器。只判断「这个 PR 的改动效果属于哪
 
 允许自动批准的效果（只能从这些里选）：
 - reference：只改镜像 tag/digest、chart 版本、同步间隔、仓库 URL
-- spec：只改 replicas / resources / 探针 / 超时 / labels / annotations
+- resources：只改 replicas / resources / 探针 / 超时（不含 env/args/command）
 - docs：只改注释或说明文字
 
 必须转人工的效果（命中任一 → verdict=BLOCK）：
+- config：改动 env / args / command / 配置内容（运行时行为会变，哪怕只是加一个 value）
 - executor：改 CI/workflow/脚本执行逻辑/action
 - access：改 RBAC、ACL、NetworkPolicy、ingress 暴露面、ServiceAccount
 - secrets：出现明文密钥、新 Secret 引用、token/证书
@@ -338,6 +339,16 @@ def model_config(model_env: str | None) -> tuple[str, str]:
     return raw, ""
 
 
+def reconcile(first: dict, second: dict) -> dict:
+    """两次判定必须同结论、同效果集合，否则按不确定处理。"""
+    if first["verdict"] == "CLEAN" and second["verdict"] == "CLEAN" \
+            and set(first.get("effects") or []) == set(second.get("effects") or []):
+        return first
+    return {"tier": "L1", "verdict": "HUMAN", "effects": first.get("effects") or [], "action": "human",
+            "reasons": [f"两次判定不一致：{first['verdict']}({','.join(first.get('effects') or [])}) "
+                        f"vs {second['verdict']}({','.join(second.get('effects') or [])})"]}
+
+
 def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
     result = classify(files, rules)
     if result["action"] == "judge":
@@ -360,7 +371,12 @@ def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
             errors = []
             for key in keys:
                 try:
-                    result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                    first = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                    # CLEAN 才复核一次：同一 PR 两次都 CLEAN 且效果集合一致才放行
+                    if first["verdict"] == "CLEAN":
+                        second = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                        first = reconcile(first, second)
+                    result = first
                     break
                 except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
                     errors.append(f"{type(exc).__name__}: {exc}"[:300])
@@ -389,6 +405,21 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
     return {"result": result, "markdown": body}
 
 
+REVERT_RE = re.compile(r"^\s*revert|\brevert(s|ed)?\b|回滚|回退", re.I)
+
+
+def revert_refs(prs: list[dict]) -> dict[int, list[int]]:
+    """启发式：revert 类 PR → 它回滚的 PR 号。标题优先，正文只在标题命中时解析。"""
+    refs: dict[int, list[int]] = {}
+    for p in prs:
+        title = p.get("title") or ""
+        if not REVERT_RE.search(title):
+            continue
+        for n in re.findall(r"#(\d{2,5})", title + " " + (p.get("body") or "")):
+            refs.setdefault(int(n), []).append(p["number"])
+    return refs
+
+
 def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict:
     """复盘最近 limit 个已关闭 PR：分层统计 + 与「实际是否合并」对照，不写评论。"""
     import time
@@ -406,6 +437,10 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
         r["title"] = (p.get("title") or "")[:60]
         rows.append(r)
 
+    reverted = revert_refs(prs)
+    for r in rows:
+        r["reverted_by"] = reverted.get(r["pr"], [])
+
     merged = [r for r in rows if r["merged"]]
     unmerged = [r for r in rows if not r["merged"]]
 
@@ -419,19 +454,22 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
     auto = [r for r in merged if r["action"] == "auto-approve"]
     l1 = [r for r in rows if r["tier"] == "L1"]
     false_pos = [r for r in unmerged if r["action"] == "auto-approve"]
+    auto_reverted = [r for r in auto if r["reverted_by"]]
     md = [MARKER, "## 📊 pr-triage 周校准", "",
           f"- 样本：最近 {len(rows)} 个已关闭 PR（merged {len(merged)} / closed-unmerged {len(unmerged)}）",
           f"- 已合并里可自动通过：**{len(auto)}**（{round(len(auto) * 100 / max(len(merged), 1))}%）",
           f"- L1 判定耗时：avg {sum(r['ms'] for r in l1) // max(len(l1), 1)}ms，max {max([r['ms'] for r in l1] or [0])}ms",
-          f"- ⚠️ 关闭未合并但影子会放行：**{len(false_pos)}**", "",
+          f"- ⚠️ 关闭未合并但影子会放行：**{len(false_pos)}**",
+          f"- ⚠️ 自动放行后又被 revert：**{len(auto_reverted)}**", "",
           "| 判定（已合并） | 数量 |", "|---|---|"]
     md += [f"| {k} | {v} |" for k, v in sorted(dist(merged).items())]
     if unmerged:
         md += ["", "| 判定（关闭未合并） | 数量 |", "|---|---|"]
         md += [f"| {k} | {v} |" for k, v in sorted(dist(unmerged).items())]
-    md += ["", "| PR | 状态 | 层 | 结论 | 效果 | 耗时 | 标题 |", "|---|---|---|---|---|---|---|"]
+    md += ["", "| PR | 状态 | 层 | 结论 | 效果 | 耗时 | revert | 标题 |", "|---|---|---|---|---|---|---|---|"]
     md += [f"| #{r['pr']} | {'merged' if r['merged'] else 'closed'} | {r['tier']} | {r['verdict']} | "
-           f"{', '.join(r.get('effects') or [])} | {r['ms']}ms | {r['title']} |" for r in rows]
+           f"{', '.join(r.get('effects') or [])} | {r['ms']}ms | "
+           f"{', '.join('#%d' % x for x in r['reverted_by']) or '-'} | {r['title']} |" for r in rows]
     body = "\n".join(md)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
@@ -441,6 +479,7 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
             fh.write(body)
     return {"counts": dist(merged), "auto": len(auto), "total": len(rows),
             "merged": len(merged), "unmerged": len(unmerged), "false_pos": len(false_pos),
+            "auto_reverted": len(auto_reverted),
             "markdown": body}
 
 
@@ -456,8 +495,8 @@ def selftest() -> int:
         },
         "reference_line_patterns": [r"^\s*[-+]?\s*(?:tag|digest|version|revision|newTag|image|interval):"],
         "l2": {"globs": [".github/**", "acl/**", "k8s/kyverno*/**", "clusters/k3s/rbac-*.yaml", "renovate.json"]},
-        "effects": {"allowed": ["reference", "spec", "docs"],
-                    "denied": ["executor", "access", "secrets", "structure", "destructive"]},
+        "effects": {"allowed": ["reference", "resources", "docs"],
+                    "denied": ["config", "executor", "access", "secrets", "structure", "destructive"]},
     })
 
     def f(name, status="modified", patch="", adds=1, dels=1):
@@ -493,15 +532,37 @@ def selftest() -> int:
     # 模型结论护栏：空 effects / 越界 effects / 非 CLEAN 都不能批
     guard_cases = [
         ({"verdict": "CLEAN", "effects": []}, "HUMAN"),
-        ({"verdict": "CLEAN", "effects": ["spec"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["config"]}, "HUMAN"),
         ({"verdict": "CLEAN", "effects": ["structure"]}, "HUMAN"),
-        ({"verdict": "BLOCK", "effects": ["spec"]}, "HUMAN"),
+        ({"verdict": "BLOCK", "effects": ["resources"]}, "HUMAN"),
     ]
     for ai, expect in guard_cases:
         got = apply_ai_verdict(ai, R)["verdict"]
         ok = got == expect
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'FAIL'} {'ai guard ' + str(ai['effects']):22s} -> {got} (expect {expect})")
+
+    # revert 解析
+    rev = revert_refs([
+        {"number": 900, "title": "revert(kyverno): drop policy (#899)", "body": ""},
+        {"number": 901, "title": "fix: normal change", "body": "rolls back #898"},
+    ])
+    rev_ok = rev.get(899) == [900] and 898 not in rev
+    bad += 0 if rev_ok else 1
+    print(f"{'ok ' if rev_ok else 'FAIL'} {'revert refs':22s} -> {rev}")
+
+    # 两次判定一致性
+    rec_cases = [
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "CLEAN", "effects": ["resources"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "CLEAN", "effects": ["reference"]}, "HUMAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "HUMAN", "effects": []}, "HUMAN"),
+    ]
+    for a, b, expect in rec_cases:
+        got = reconcile(a, b)["verdict"]
+        ok = got == expect
+        bad += 0 if ok else 1
+        print(f"{'ok ' if ok else 'FAIL'} {'reconcile ' + a['effects'][0]:22s} -> {got} (expect {expect})")
 
     # 预算护栏：超单文件上限必须抛错（fail-closed），不能静默截断
     try:
@@ -515,7 +576,7 @@ def selftest() -> int:
     bad += 0 if budget_ok else 1
     print(f"{'ok ' if budget_ok else 'FAIL'} {'budget guard':22s} -> {why}")
 
-    total = len(cases) + 1 + len(guard_cases)
+    total = len(cases) + 2 + len(guard_cases) + len(rec_cases)
     print(f"selftest: {total - bad}/{total} passed")
     return 0 if bad == 0 else 1
 
@@ -545,7 +606,8 @@ def main(argv: list[str]) -> int:
             print(f"calibrate failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         print(out["markdown"])
-        print(json.dumps({k: out[k] for k in ("counts", "auto", "total", "merged", "unmerged", "false_pos")},
+        print(json.dumps({k: out[k] for k in ("counts", "auto", "total", "merged", "unmerged",
+                                              "false_pos", "auto_reverted")},
                          ensure_ascii=False, indent=2))
         return 0
     if not args.repo or not args.pr:
