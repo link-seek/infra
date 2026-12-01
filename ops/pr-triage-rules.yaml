@@ -72,7 +72,7 @@ l2:
     - "ops/opencode-ops/**"
 
 effects:
-  # L1 允许模型自行批准的效果类别
-  allowed: [reference, spec, docs]
+  # L1 允许模型自行批准的效果类别（不含 config：env/args 改动会变运行时行为）
+  allowed: [reference, resources, docs]
   # 命中任一即必须转人工（模型无权豁免）
-  denied: [executor, access, secrets, structure, destructive]
+  denied: [config, executor, access, secrets, structure, destructive]

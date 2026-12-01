@@ -194,10 +194,11 @@ PROMPT = """你是 PR 分流器。只判断「这个 PR 的改动效果属于哪
 
 允许自动批准的效果（只能从这些里选）：
 - reference：只改镜像 tag/digest、chart 版本、同步间隔、仓库 URL
-- spec：只改 replicas / resources / 探针 / 超时 / labels / annotations
+- resources：只改 replicas / resources / 探针 / 超时（不含 env/args/command）
 - docs：只改注释或说明文字
 
 必须转人工的效果（命中任一 → verdict=BLOCK）：
+- config：改动 env / args / command / 配置内容（运行时行为会变，哪怕只是加一个 value）
 - executor：改 CI/workflow/脚本执行逻辑/action
 - access：改 RBAC、ACL、NetworkPolicy、ingress 暴露面、ServiceAccount
 - secrets：出现明文密钥、新 Secret 引用、token/证书
@@ -338,6 +339,16 @@ def model_config(model_env: str | None) -> tuple[str, str]:
     return raw, ""
 
 
+def reconcile(first: dict, second: dict) -> dict:
+    """两次判定必须同结论、同效果集合，否则按不确定处理。"""
+    if first["verdict"] == "CLEAN" and second["verdict"] == "CLEAN" \
+            and set(first.get("effects") or []) == set(second.get("effects") or []):
+        return first
+    return {"tier": "L1", "verdict": "HUMAN", "effects": first.get("effects") or [], "action": "human",
+            "reasons": [f"两次判定不一致：{first['verdict']}({','.join(first.get('effects') or [])}) "
+                        f"vs {second['verdict']}({','.join(second.get('effects') or [])})"]}
+
+
 def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
     result = classify(files, rules)
     if result["action"] == "judge":
@@ -360,7 +371,12 @@ def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
             errors = []
             for key in keys:
                 try:
-                    result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                    first = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                    # CLEAN 才复核一次：同一 PR 两次都 CLEAN 且效果集合一致才放行
+                    if first["verdict"] == "CLEAN":
+                        second = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                        first = reconcile(first, second)
+                    result = first
                     break
                 except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
                     errors.append(f"{type(exc).__name__}: {exc}"[:300])
@@ -456,8 +472,8 @@ def selftest() -> int:
         },
         "reference_line_patterns": [r"^\s*[-+]?\s*(?:tag|digest|version|revision|newTag|image|interval):"],
         "l2": {"globs": [".github/**", "acl/**", "k8s/kyverno*/**", "clusters/k3s/rbac-*.yaml", "renovate.json"]},
-        "effects": {"allowed": ["reference", "spec", "docs"],
-                    "denied": ["executor", "access", "secrets", "structure", "destructive"]},
+        "effects": {"allowed": ["reference", "resources", "docs"],
+                    "denied": ["config", "executor", "access", "secrets", "structure", "destructive"]},
     })
 
     def f(name, status="modified", patch="", adds=1, dels=1):
@@ -493,15 +509,28 @@ def selftest() -> int:
     # 模型结论护栏：空 effects / 越界 effects / 非 CLEAN 都不能批
     guard_cases = [
         ({"verdict": "CLEAN", "effects": []}, "HUMAN"),
-        ({"verdict": "CLEAN", "effects": ["spec"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["config"]}, "HUMAN"),
         ({"verdict": "CLEAN", "effects": ["structure"]}, "HUMAN"),
-        ({"verdict": "BLOCK", "effects": ["spec"]}, "HUMAN"),
+        ({"verdict": "BLOCK", "effects": ["resources"]}, "HUMAN"),
     ]
     for ai, expect in guard_cases:
         got = apply_ai_verdict(ai, R)["verdict"]
         ok = got == expect
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'FAIL'} {'ai guard ' + str(ai['effects']):22s} -> {got} (expect {expect})")
+
+    # 两次判定一致性
+    rec_cases = [
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "CLEAN", "effects": ["resources"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "CLEAN", "effects": ["reference"]}, "HUMAN"),
+        ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "HUMAN", "effects": []}, "HUMAN"),
+    ]
+    for a, b, expect in rec_cases:
+        got = reconcile(a, b)["verdict"]
+        ok = got == expect
+        bad += 0 if ok else 1
+        print(f"{'ok ' if ok else 'FAIL'} {'reconcile ' + a['effects'][0]:22s} -> {got} (expect {expect})")
 
     # 预算护栏：超单文件上限必须抛错（fail-closed），不能静默截断
     try:
@@ -515,7 +544,7 @@ def selftest() -> int:
     bad += 0 if budget_ok else 1
     print(f"{'ok ' if budget_ok else 'FAIL'} {'budget guard':22s} -> {why}")
 
-    total = len(cases) + 1 + len(guard_cases)
+    total = len(cases) + 1 + len(guard_cases) + len(rec_cases)
     print(f"selftest: {total - bad}/{total} passed")
     return 0 if bad == 0 else 1
 
