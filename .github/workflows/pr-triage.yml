@@ -57,7 +57,7 @@ jobs:
       - name: install pyyaml
         run: pip install --quiet pyyaml
 
-      - name: selftest（规则回归，24 例）
+      - name: selftest（规则回归，25 例）
         run: python3 scripts/pr_triage.py --selftest
 
       - name: triage single PR

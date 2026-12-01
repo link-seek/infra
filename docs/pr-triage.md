@@ -32,7 +32,10 @@ L2 列表写死在规则文件里，脚本不做「AI 说可以就降级」这�
 - 每个 PR 会有一条 sticky 评论（标记 `<!-- pr-triage -->`），内容 = 层 / 效果 / 结论 / 依据；
 - job summary 里同样有一份；
 - 复盘历史 PR：`gh workflow run pr-triage.yml -f pr=<number>`（不写评论）；
-- 规则回归：`python3 scripts/pr_triage.py --selftest`（20 例，工作流每次都跑）。
+- 周校准报告（`-f limit=N`，默认周一自动跑）字段：
+  样本（merged / closed-unmerged）、已合并里自动通过率、L1 判定 avg/max 耗时、
+  **关闭未合并但影子会放行**、**自动放行后被 revert**，以及每个 PR 的层/效果/revert 指向；
+- 规则回归：`python3 scripts/pr_triage.py --selftest`（25 例，工作流每次都跑）。
 
 ## 校准记录
 

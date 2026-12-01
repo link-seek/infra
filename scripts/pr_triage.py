@@ -405,6 +405,21 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
     return {"result": result, "markdown": body}
 
 
+REVERT_RE = re.compile(r"^\s*revert|\brevert(s|ed)?\b|回滚|回退", re.I)
+
+
+def revert_refs(prs: list[dict]) -> dict[int, list[int]]:
+    """启发式：revert 类 PR → 它回滚的 PR 号。标题优先，正文只在标题命中时解析。"""
+    refs: dict[int, list[int]] = {}
+    for p in prs:
+        title = p.get("title") or ""
+        if not REVERT_RE.search(title):
+            continue
+        for n in re.findall(r"#(\d{2,5})", title + " " + (p.get("body") or "")):
+            refs.setdefault(int(n), []).append(p["number"])
+    return refs
+
+
 def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict:
     """复盘最近 limit 个已关闭 PR：分层统计 + 与「实际是否合并」对照，不写评论。"""
     import time
@@ -422,6 +437,10 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
         r["title"] = (p.get("title") or "")[:60]
         rows.append(r)
 
+    reverted = revert_refs(prs)
+    for r in rows:
+        r["reverted_by"] = reverted.get(r["pr"], [])
+
     merged = [r for r in rows if r["merged"]]
     unmerged = [r for r in rows if not r["merged"]]
 
@@ -435,19 +454,22 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
     auto = [r for r in merged if r["action"] == "auto-approve"]
     l1 = [r for r in rows if r["tier"] == "L1"]
     false_pos = [r for r in unmerged if r["action"] == "auto-approve"]
+    auto_reverted = [r for r in auto if r["reverted_by"]]
     md = [MARKER, "## 📊 pr-triage 周校准", "",
           f"- 样本：最近 {len(rows)} 个已关闭 PR（merged {len(merged)} / closed-unmerged {len(unmerged)}）",
           f"- 已合并里可自动通过：**{len(auto)}**（{round(len(auto) * 100 / max(len(merged), 1))}%）",
           f"- L1 判定耗时：avg {sum(r['ms'] for r in l1) // max(len(l1), 1)}ms，max {max([r['ms'] for r in l1] or [0])}ms",
-          f"- ⚠️ 关闭未合并但影子会放行：**{len(false_pos)}**", "",
+          f"- ⚠️ 关闭未合并但影子会放行：**{len(false_pos)}**",
+          f"- ⚠️ 自动放行后又被 revert：**{len(auto_reverted)}**", "",
           "| 判定（已合并） | 数量 |", "|---|---|"]
     md += [f"| {k} | {v} |" for k, v in sorted(dist(merged).items())]
     if unmerged:
         md += ["", "| 判定（关闭未合并） | 数量 |", "|---|---|"]
         md += [f"| {k} | {v} |" for k, v in sorted(dist(unmerged).items())]
-    md += ["", "| PR | 状态 | 层 | 结论 | 效果 | 耗时 | 标题 |", "|---|---|---|---|---|---|---|"]
+    md += ["", "| PR | 状态 | 层 | 结论 | 效果 | 耗时 | revert | 标题 |", "|---|---|---|---|---|---|---|---|"]
     md += [f"| #{r['pr']} | {'merged' if r['merged'] else 'closed'} | {r['tier']} | {r['verdict']} | "
-           f"{', '.join(r.get('effects') or [])} | {r['ms']}ms | {r['title']} |" for r in rows]
+           f"{', '.join(r.get('effects') or [])} | {r['ms']}ms | "
+           f"{', '.join('#%d' % x for x in r['reverted_by']) or '-'} | {r['title']} |" for r in rows]
     body = "\n".join(md)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
@@ -457,6 +479,7 @@ def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict
             fh.write(body)
     return {"counts": dist(merged), "auto": len(auto), "total": len(rows),
             "merged": len(merged), "unmerged": len(unmerged), "false_pos": len(false_pos),
+            "auto_reverted": len(auto_reverted),
             "markdown": body}
 
 
@@ -520,6 +543,15 @@ def selftest() -> int:
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'FAIL'} {'ai guard ' + str(ai['effects']):22s} -> {got} (expect {expect})")
 
+    # revert 解析
+    rev = revert_refs([
+        {"number": 900, "title": "revert(kyverno): drop policy (#899)", "body": ""},
+        {"number": 901, "title": "fix: normal change", "body": "rolls back #898"},
+    ])
+    rev_ok = rev.get(899) == [900] and 898 not in rev
+    bad += 0 if rev_ok else 1
+    print(f"{'ok ' if rev_ok else 'FAIL'} {'revert refs':22s} -> {rev}")
+
     # 两次判定一致性
     rec_cases = [
         ({"verdict": "CLEAN", "effects": ["resources"]}, {"verdict": "CLEAN", "effects": ["resources"]}, "CLEAN"),
@@ -544,7 +576,7 @@ def selftest() -> int:
     bad += 0 if budget_ok else 1
     print(f"{'ok ' if budget_ok else 'FAIL'} {'budget guard':22s} -> {why}")
 
-    total = len(cases) + 1 + len(guard_cases) + len(rec_cases)
+    total = len(cases) + 2 + len(guard_cases) + len(rec_cases)
     print(f"selftest: {total - bad}/{total} passed")
     return 0 if bad == 0 else 1
 
@@ -574,7 +606,8 @@ def main(argv: list[str]) -> int:
             print(f"calibrate failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         print(out["markdown"])
-        print(json.dumps({k: out[k] for k in ("counts", "auto", "total", "merged", "unmerged", "false_pos")},
+        print(json.dumps({k: out[k] for k in ("counts", "auto", "total", "merged", "unmerged",
+                                              "false_pos", "auto_reverted")},
                          ensure_ascii=False, indent=2))
         return 0
     if not args.repo or not args.pr:
