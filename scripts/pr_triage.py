@@ -405,7 +405,8 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
     return {"result": result, "markdown": body}
 
 
-REVERT_RE = re.compile(r"^\s*revert|\brevert(s|ed)?\b|回滚|回退", re.I)
+# 只认「标题以 revert/回滚/回退 开头」的 PR；正文里的提及不算（会把讨论 revert 的 PR 误判成回滚）。
+REVERT_RE = re.compile(r"^\s*(?:revert\b|回滚|回退)", re.I)
 
 
 def revert_refs(prs: list[dict]) -> dict[int, list[int]]:
@@ -416,7 +417,9 @@ def revert_refs(prs: list[dict]) -> dict[int, list[int]]:
         if not REVERT_RE.search(title):
             continue
         for n in re.findall(r"#(\d{2,5})", title + " " + (p.get("body") or "")):
-            refs.setdefault(int(n), []).append(p["number"])
+            lst = refs.setdefault(int(n), [])
+            if p["number"] not in lst:
+                lst.append(p["number"])
     return refs
 
 
@@ -547,8 +550,10 @@ def selftest() -> int:
     rev = revert_refs([
         {"number": 900, "title": "revert(kyverno): drop policy (#899)", "body": ""},
         {"number": 901, "title": "fix: normal change", "body": "rolls back #898"},
+        # 标题提到 revert（讨论该功能）但本身不是回滚 → 不应命中
+        {"number": 902, "title": "feat: add revert detection (#900)", "body": "回滚 #899"},
     ])
-    rev_ok = rev.get(899) == [900] and 898 not in rev
+    rev_ok = rev.get(899) == [900] and 898 not in rev and rev.get(900) != [902]
     bad += 0 if rev_ok else 1
     print(f"{'ok ' if rev_ok else 'FAIL'} {'revert refs':22s} -> {rev}")
 
