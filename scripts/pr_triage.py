@@ -237,14 +237,21 @@ def llm_judge(files: list[dict], rules: Rules, model: str, base: str, key: str) 
     payload = {"model": model, "temperature": 0,
                "messages": [{"role": "system", "content": PROMPT},
                             {"role": "user", "content": user}]}
-    req = urllib.request.Request(
-        base.rstrip("/") + "/chat/completions",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}",
-                 "x-api-key": key, "Accept": "application/json"},
-        method="POST")
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        data = json.loads(resp.read().decode())
+    import uuid
+
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+               "x-api-key": key, "Accept": "application/json",
+               # OpenCode Go 订阅端点要求会话头（缺了会被拒绝，且不一定是 400）
+               "x-opencode-session": os.environ.get("OPENCODE_SESSION_ID") or str(uuid.uuid4()),
+               "User-Agent": "opencode-pr-triage/0.1"}
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
+                                 data=json.dumps(payload).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = (exc.read() or b"")[:400].decode("utf-8", "replace")
+        raise ValueError(f"HTTP {exc.code}: {detail}") from exc
     text = data["choices"][0]["message"]["content"] or ""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
@@ -326,7 +333,10 @@ def model_config(model_env: str | None) -> tuple[str, str]:
 def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
     result = classify(files, rules)
     if result["action"] == "judge":
-        key = os.environ.get("OPENCODE_API_KEY") or os.environ.get("LITELLM_API_KEY") or ""
+        keys = [k for k in (os.environ.get("TRIAGE_LLM_KEY"),
+                            os.environ.get("OPENCODE_API_KEY_BULK"),
+                            os.environ.get("OPENCODE_API_KEY"),
+                            os.environ.get("LITELLM_API_KEY")) if k]
         mdl, cfg_base = model_config(model or os.environ.get("TRIAGE_MODEL"))
         base = (os.environ.get("TRIAGE_LLM_BASE_URL") or cfg_base
                 or os.environ.get("LITELLM_BASE_URL")
@@ -334,16 +344,21 @@ def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
         mdl = mdl or "beam-free"
         if mdl.startswith("opencode-go/"):
             mdl = mdl.split("/", 1)[1]
-        if not key:
+        if not keys:
             result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
                       "reasons": ["缺少模型凭据（OPENCODE_API_KEY/LITELLM_API_KEY），fail-closed"]}
         else:
-            try:
-                hint = result.get("reasons") if result.get("verdict") == "PENDING_AI" else None
-                result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
-            except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
+            hint = result.get("reasons") if result.get("verdict") == "PENDING_AI" else None
+            errors = []
+            for key in keys:
+                try:
+                    result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules, hint)
+                    break
+                except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
+                    errors.append(f"{type(exc).__name__}: {exc}"[:300])
+            else:
                 result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
-                          "reasons": [f"模型判定失败，fail-closed：{type(exc).__name__}: {exc}"[:300]]}
+                          "reasons": ["模型判定失败，fail-closed：" + " / ".join(errors)]}
     result["file_count"] = len(files)
     result["changed_lines"] = sum(int(f.get("additions", 0)) + int(f.get("deletions", 0)) for f in files)
     return result

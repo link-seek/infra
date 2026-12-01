@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 20
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 长任务走 bulk 车道（与 opencode-review 一致）；脚本内部 bulk→fast 依次重试
+      OPENCODE_API_KEY_BULK: ${{ secrets.OPENCODE_API_KEY_BULK }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       TRIAGE_MODEL: ${{ vars.OPENCODE_MODEL }}
       PR: ${{ github.event.pull_request.number || inputs.pr }}
