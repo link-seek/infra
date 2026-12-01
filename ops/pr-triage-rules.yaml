@@ -1,0 +1,78 @@
+# PR 分流规则（shadow 阶段只判定、不动作）
+# ---------------------------------------------------------------------------
+# 三层：
+#   L0  固定规则可判 → 只改引用/文档/声明，机械可验证，不需要模型
+#   L1  内容相关     → 交给模型判「效果类别」，必要时转人工
+#   L2  永远人审     → 执行者/访问控制/生命周期/密钥/破坏性
+#
+# 改这里不用改代码。L2 的判定写死在脚本里、不读 AI 结论（AI 只能升不能降）。
+# 生效动作（terraform apply / cf-edge-apply / k3s-*）不在这条链上，仍然人工 dispatch。
+version: 1
+
+limits:
+  max_files: 30            # 超过就转人工，防止大杂烩 PR 混过去
+  max_changed_lines: 500
+
+l0:
+  # 纯文档 / 纯声明：merge 不作用于线上（apply 另有门）
+  globs:
+    - "docs/**"
+    - "README.md"
+    - "iac/terraform/cloudflare/**"
+    - "edge/cloudflare/**"
+    - "ops/swr-retention.yaml"
+  # 只允许「改引用」的文件：diff 里每一行都必须命中 reference_line_patterns
+  ref_only_globs:
+    - "clusters/k3s/git-docker-images.yaml"
+    - "clusters/k3s/helmrelease-*.yaml"
+  # CI 生成的文件：只准改 digest/版本行，不允许新增/删除文件本身
+  generated_globs:
+    - "clusters/k3s/git-docker-images.yaml"
+
+# 引用行的形状（tag/digest/version/revision/image/interval）
+reference_line_patterns:
+  - '^\s*[-+]?\s*(?:tag|digest|version|revision|newTag|image|chart|interval):'
+  - '^\s*[-+]?\s*#?\s*release:'
+
+l2:
+  globs:
+    # 执行者：改 workflow/脚本 = 改「谁被执行」，可外带 secrets
+    - ".github/**"
+    - "AGENTS.md"
+    - ".gitleaks.toml"
+    - "renovate.json"          # 改 automerge/白名单 = 改执行者
+    - "CODEOWNERS"
+    - "scripts/cf-mint**"
+    - "scripts/*token**"
+    - "scripts/*restore**"
+    - "scripts/contract_check.py"
+    - "scripts/image-policy.py"
+    - "scripts/cf-edge-apply.py"
+    - "scripts/check_k8s_dup.py"
+    - "scripts/kubeconform_scan.sh"
+    # 访问控制
+    - "acl/**"
+    - "ts/**"
+    - "k8s/egress/**"
+    - "k8s/ci-deployer/**"
+    - "clusters/k3s/rbac-*.yaml"
+    # 集群准入 / 存储 / 密钥
+    - "k8s/kyverno*/**"
+    - "k8s/nfs/**"
+    - "k8s/infisical*/**"
+    - "k8s/restore/**"
+    - "k8s/system-upgrade/**"
+    - "clusters/k3s/kyverno-*.yaml"
+    - "iac/ansible/**"
+    - "iac/infisical/**"
+    # 节点生命周期
+    - "node/**"
+    - "k8s/etcd-backup/**"
+    # 运维应用本身
+    - "ops/opencode-ops/**"
+
+effects:
+  # L1 允许模型自行批准的效果类别
+  allowed: [reference, spec, docs]
+  # 命中任一即必须转人工（模型无权豁免）
+  denied: [executor, access, secrets, structure, destructive]

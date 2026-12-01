@@ -1,0 +1,61 @@
+# PR 分流（shadow → enforce）
+
+> 目标：把「每张 PR 都要人点一次 Approve」拆成三层——机械可判的直接过、内容相关的交模型、剩下的留给人。
+> 当前阶段：**shadow**（只判定、只评论，不 approve、不 merge）。
+
+## 三层
+
+| 层 | 判据 | 谁能批 | 典型改动 |
+|---|---|---|---|
+| **L0** | 纯文档/纯声明，或 diff 逐行都是 `tag/digest/version/revision` 引用 | 固定规则 | `docs/**`、`iac/terraform/cloudflare/**`、`edge/cloudflare/**`、`git-docker-images.yaml`、`helmrelease-*` 只改 tag |
+| **L1** | 内容相关：需要读懂 diff 才能判「效果」 | 模型（白名单效果内） | helmrelease 加 env、resources/探针调整、普通脚本注释 |
+| **L2** | 执行者/访问控制/生命周期/密钥/破坏性 | 人 | `.github/**`、`acl/**`、`k8s/kyverno*`、`rbac-*`、`node/**`、`renovate.json` |
+
+## 判定流程
+
+```
+files = PR 改动列表
+if 命中 L2 路径                     -> L2 / HUMAN（代码内短路，模型无权降级）
+elif 文件>30 或 行>500              -> L1 / HUMAN（大杂烩不自动）
+elif 全员 L0 且引用行逐行核对通过     -> L0 / CLEAN
+else                               -> L1 / 模型判 effects
+     effects ⊆ {reference,spec,docs} 且无违规 -> CLEAN
+     命中 {executor,access,secrets,structure,destructive} -> HUMAN
+     模型超时/解析失败/patch 缺失 -> CANNOT_JUDGE（fail-closed）
+```
+
+规则在 `ops/pr-triage-rules.yaml`（路径白名单、引用行正则、上限、效果集合），改策略不用改代码。
+L2 列表写死在规则文件里，脚本不做「AI 说可以就降级」这种事。
+
+## 影子模式怎么看结果
+
+- 每个 PR 会有一条 sticky 评论（标记 `<!-- pr-triage -->`），内容 = 层 / 效果 / 结论 / 依据；
+- job summary 里同样有一份；
+- 复盘历史 PR：`gh workflow run pr-triage.yml -f pr=<number>`（不写评论）；
+- 规则回归：`python3 scripts/pr_triage.py --selftest`（15 例，工作流每次都跑）。
+
+## 校准记录
+
+（每次跑完一批历史 PR 就把分布和误判记在这里）
+
+| 日期 | 样本 | L0 | L1-CLEAN | L1-HUMAN | L2 | 备注 |
+|---|---|---|---|---|---|---|
+| 2026-12-01 | 最近 60 个已合并 PR | 29 (48.3%) | 3 (5.0%) | 5 (8.3%) | 23 (38.3%) | 自动 53.3% / 人工 46.7%；L1 平均 46s（beam-free），max 88s |
+
+首轮校准的观察：
+
+- **L2 里 9 个是 `clusters/k3s/kyverno-protect-base.yaml`**（PolicyException 名单），确认这类改动必须人审；
+  其次是 `.github/workflows/opencode-ops-deploy.yml`（3）和 `CODEOWNERS`（2）。
+- **L1 的 5 个 HUMAN 全部合理**：`#947`/`#952` 新增 `COGNEE_BROKER_TOKEN` 的 `secretKeyRef`（新 Secret 依赖，
+  起不来就是 CrashLoop），`#923`/`#926` 新增 RBAC/PVC 资源（structure），`#951` 把 Flux Kustomization 的
+  path 换目录（structure）。
+- **L1 的 3 个 CLEAN**：`#924` 去掉 `replicaCount: 0`（scale up）、`#938` digest + env、`#987` 新增 env（无凭据）。
+- 误判观察：`#947`/`#952` 的 `COGNEE_BROKER_URL` 是普通 URL，模型把整个 env 块判成 secrets 而升级——
+  **偏保守，可接受**；如果后续觉得太吵，可以在 prompt 里区分「新增 secretKeyRef」与「普通 value」。
+
+## 开 enforce 的前置条件
+
+1. 连续 2 周 shadow 结果里，L0/L1-CLEAN 的 PR **没有**出现「本该人审却被自动放行」的情况；
+2. 自动通过的比例稳定（低于 30% 说明规则太紧，高于 80% 要复核是否放太松）；
+3. 抽检 10% 自动通过的 PR，人工确认无误；
+4. 接 approve 时用独立身份（`bot-xyc`，有 write，批准会计入 required review），且 `enforce` 模式仍只做 approve，**不做** apply。

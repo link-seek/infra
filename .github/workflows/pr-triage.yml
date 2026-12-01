@@ -1,0 +1,79 @@
+name: pr-triage
+
+# PR 分流（shadow）：判定这个 PR 该走哪条门（L0 固定规则 / L1 模型 / L2 人工）。
+# 当前只判定 + 评论，不 approve、不 merge。跑一段时间看准确率，再决定是否接 enforce。
+# 每周一自动复盘最近 20 个已合并 PR（校准报告写进 job summary）。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number（复盘单个 PR 用；留空则走 calibrate）"
+        required: false
+        default: ""
+      limit:
+        description: "calibrate 样本量（默认 20）"
+        required: false
+        default: "20"
+      mode:
+        description: "shadow=只判定；enforce=预留"
+        type: choice
+        options: [shadow, enforce]
+        default: shadow
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-triage-${{ github.event.pull_request.number || inputs.pr || 'calibrate' }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      TRIAGE_MODEL: ${{ vars.OPENCODE_MODEL }}
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      MODE: ${{ github.event_name == 'pull_request' && 'shadow' || inputs.mode || 'shadow' }}
+      LIMIT: ${{ inputs.limit || '20' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install pyyaml
+        run: pip install --quiet pyyaml
+
+      - name: selftest（规则回归，15 例）
+        run: python3 scripts/pr_triage.py --selftest
+
+      - name: triage single PR
+        if: ${{ env.PR != '' }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "$GITHUB_REPOSITORY" --pr "$PR" --rules ops/pr-triage-rules.yaml
+                --mode "$MODE" --out /tmp/triage.md)
+          # 只在 PR 事件下回写 sticky 评论；手动复盘已合并 PR 时不留噪音
+          if [ "${{ github.event_name }}" = "pull_request" ]; then ARGS+=(--comment); fi
+          python3 scripts/pr_triage.py "${ARGS[@]}"
+          { echo "### pr-triage（shadow）"; cat /tmp/triage.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: calibrate（最近 N 个已合并 PR）
+        if: ${{ env.PR == '' }}
+        run: |
+          set -euo pipefail
+          CALIBRATE_OUT=/tmp/calibrate.md python3 scripts/pr_triage.py \
+            --repo "$GITHUB_REPOSITORY" --rules ops/pr-triage-rules.yaml \
+            --calibrate --limit "$LIMIT"
+          { echo "### pr-triage 周校准"; cat /tmp/calibrate.md; } >> "$GITHUB_STEP_SUMMARY"
