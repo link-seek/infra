@@ -1,0 +1,64 @@
+name: pr-triage
+
+# PR 分流（shadow）：判定这个 PR 该走哪条门（L0 固定规则 / L1 模型 / L2 人工）。
+# 设计：docs/omnara 之外不碰；本工作流只读 + 评论，不 approve、不 merge。
+# 跑一段观察准确率后，再把 shadow 切成 enforce（届时才接 approve/merge）。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number（复盘用，可指向已合并 PR）"
+        required: true
+      mode:
+        description: "shadow=只判定；enforce=预留"
+        type: choice
+        options: [shadow, enforce]
+        default: shadow
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-triage-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      TRIAGE_MODEL: ${{ vars.OPENCODE_MODEL }}
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      MODE: ${{ github.event_name == 'pull_request' && 'shadow' || inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install pyyaml
+        run: pip install --quiet pyyaml
+
+      - name: selftest（规则回归，13 例）
+        run: python3 scripts/pr_triage.py --selftest
+
+      - name: triage
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "$GITHUB_REPOSITORY" --pr "$PR" --rules ops/pr-triage-rules.yaml
+                --mode "$MODE" --out /tmp/triage.md)
+          # 只在 PR 事件下回写 sticky 评论；手动复盘已合并 PR 时不留噪音
+          if [ "${{ github.event_name }}" = "pull_request" ]; then ARGS+=(--comment); fi
+          python3 scripts/pr_triage.py "${ARGS[@]}"
+          {
+            echo "### pr-triage（shadow）"
+            cat /tmp/triage.md
+          } >> "$GITHUB_STEP_SUMMARY"

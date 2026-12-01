@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""PR 分流（shadow 模式）：判定一个 PR 该走 L0/L1/L2 哪条门，只记录不动作。
+
+设计要点：
+  * 固定规则判「事实」（路径、是否只改引用、文件数/行数）；
+  * 模型只判「效果类别」（reference/spec/docs 可自动，executor/access/secrets/structure/destructive 转人工）；
+  * L2 路径在代码里短路，模型无权降级；
+  * 任何异常（模型超时、解析失败、patch 缺失）一律 fail-closed → 转人工。
+
+用法：
+  python3 scripts/pr_triage.py --repo O/R --pr 123 --rules ops/pr-triage-rules.yaml
+  python3 scripts/pr_triage.py --selftest
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+MARKER = "<!-- pr-triage -->"
+TIERS = {"L0": 0, "L1": 1, "L2": 2}
+
+
+# --------------------------------------------------------------------------- 工具
+
+def glob_to_re(pattern: str) -> re.Pattern:
+    """`**` 跨目录，`*` 不跨目录，`?` 单字符。"""
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*" and pattern[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+            if i < len(pattern) and pattern[i] == "/":
+                i += 1
+            continue
+        if ch == "*":
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _split(s: str) -> list[str]:
+    return [p for p in (s or "").split() if p]
+
+
+def changed_lines(patch: str | None) -> list[str]:
+    if not patch:
+        return []
+    return [ln for ln in patch.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+
+
+def gh(*args: str) -> str:
+    cp = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args)}: {cp.stderr.strip()[:400]}")
+    return cp.stdout
+
+
+def pr_files(repo: str, pr: int) -> list[dict]:
+    files, page = [], 1
+    while True:
+        chunk = json.loads(gh("api", f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}"))
+        files.extend(chunk)
+        if len(chunk) < 100:
+            return files
+        page += 1
+
+
+# --------------------------------------------------------------------------- 规则
+
+class Rules:
+    def __init__(self, doc: dict):
+        l0 = doc.get("l0") or {}
+        limits = doc.get("limits") or {}
+        self.l0_globs = [glob_to_re(g) for g in l0.get("globs") or []]
+        self.l0_ref_only = [glob_to_re(g) for g in l0.get("ref_only_globs") or []]
+        self.l0_generated = [glob_to_re(g) for g in l0.get("generated_globs") or []]
+        self.ref_patterns = [re.compile(p) for p in doc.get("reference_line_patterns") or []]
+        self.l2_globs = [glob_to_re(g) for g in (doc.get("l2") or {}).get("globs") or []]
+        self.max_files = int(limits.get("max_files", 30))
+        self.max_lines = int(limits.get("max_changed_lines", 500))
+        effects = doc.get("effects") or {}
+        self.allowed_effects = set(effects.get("allowed") or [])
+        self.denied_effects = set(effects.get("denied") or [])
+
+    def match(self, patterns: list[re.Pattern], path: str) -> bool:
+        return any(p.match(path) for p in patterns)
+
+    def is_l2(self, path: str) -> bool:
+        return self.match(self.l2_globs, path)
+
+    def is_l0_plain(self, path: str) -> bool:
+        return self.match(self.l0_globs, path)
+
+    def is_l0_ref_only(self, path: str) -> bool:
+        return self.match(self.l0_ref_only, path)
+
+    def is_generated(self, path: str) -> bool:
+        return self.match(self.l0_generated, path)
+
+    def ref_only_diff_ok(self, patch: str | None) -> tuple[bool, str]:
+        lines = changed_lines(patch)
+        if not patch:
+            return False, "patch 缺失（二进制或过大），无法确认只改引用"
+        if not lines:
+            return False, "没有可识别的改动行"
+        bad = [ln for ln in lines if not any(p.match(ln) for p in self.ref_patterns)]
+        if bad:
+            return False, f"含非引用行：{bad[0].strip()[:80]}"
+        return True, "全部为引用行"
+
+
+# --------------------------------------------------------------------------- 分类
+
+def classify(files: list[dict], rules: Rules) -> dict:
+    names = [f["filename"] for f in files]
+    changed = sum(int(f.get("additions", 0)) + int(f.get("deletions", 0)) for f in files)
+    if not names:
+        return {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
+                "reasons": ["PR 没有可读的改动文件"], }
+
+    # 1) L2 短路：路径本身不可自动
+    l2_hits = [n for n in names if rules.is_l2(n)]
+    if l2_hits:
+        return {
+            "tier": "L2",
+            "verdict": "HUMAN",
+            "effects": ["executor-or-access"],
+            "reasons": [f"命中 L2 路径：{p}" for p in l2_hits[:5]],
+            "action": "human",
+        }
+
+    # 2) 超限：大杂烩 PR 转人工（L1 让模型看，但不自动批）
+    if len(files) > rules.max_files or changed > rules.max_lines:
+        return {
+            "tier": "L1",
+            "verdict": "HUMAN",
+            "effects": ["oversize"],
+            "reasons": [f"改动超限：{len(files)} 文件 / {changed} 行（上限 {rules.max_files}/{rules.max_lines}）"],
+            "action": "human",
+        }
+
+    # 3) L0：全部命中白名单，且「只改引用」的文件逐行核对
+    if all(rules.is_l0_plain(n) or rules.is_l0_ref_only(n) for n in names):
+        reasons, ok = [], True
+        for f in files:
+            name = f["filename"]
+            if rules.is_l0_ref_only(name):
+                if f.get("status") != "modified":
+                    ok, why = False, f"{name}: 状态为 {f.get('status')}，不是纯修改"
+                else:
+                    ok, why = rules.ref_only_diff_ok(f.get("patch"))
+                reasons.append(f"{name}: {why}")
+                if not ok:
+                    break
+            elif rules.is_generated(name) and f.get("status") != "modified":
+                ok, why = False, f"{name}: 生成文件只能改内容，不能 {f.get('status')}"
+                reasons.append(why)
+                break
+        if ok:
+            return {
+                "tier": "L0",
+                "verdict": "CLEAN",
+                "effects": ["reference-or-declaration"],
+                "reasons": reasons or [f"{len(names)} 个文件均为白名单路径"],
+                "action": "auto-approve",
+            }
+        return {
+            "tier": "L1",
+            "verdict": "CANNOT_JUDGE",
+            "effects": ["unknown"],
+            "reasons": reasons,
+            "action": "human",
+        }
+
+    # 4) 其余交给模型
+    return {"tier": "L1", "verdict": "PENDING_AI", "effects": [], "reasons": [], "action": "judge"}
+
+
+# --------------------------------------------------------------------------- 模型
+
+ALLOWED_EFFECTS = ("reference", "spec", "docs")
+DENIED_EFFECTS = ("executor", "access", "secrets", "structure", "destructive")
+
+PROMPT = """你是 PR 分流器。只判断「这个 PR 的改动效果属于哪一类」，不要评论风格。
+
+允许自动批准的效果（只能从这些里选）：
+- reference：只改镜像 tag/digest、chart 版本、同步间隔、仓库 URL
+- spec：只改 replicas / resources / 探针 / 超时 / labels / annotations
+- docs：只改注释或说明文字
+
+必须转人工的效果（命中任一 → verdict=BLOCK）：
+- executor：改 CI/workflow/脚本执行逻辑/action
+- access：改 RBAC、ACL、NetworkPolicy、ingress 暴露面、ServiceAccount
+- secrets：出现明文密钥、新 Secret 引用、token/证书
+- structure：新增/删除资源、CRD、webhook、Kyverno 策略、StorageClass、namespace
+- destructive：删除数据、缩短保留期、force/--admin 类操作
+
+硬性约束（违反任一条 → BLOCK）：
+1. 镜像必须 digest pin（@sha256:），不得 :latest
+2. 工作负载必须有 resources.requests/limits
+3. 不得出现 hostPath / privileged / hostNetwork
+4. 不得把白名单外的 registry 写进清单
+5. env 的值必须是 ${VAR} 引用，不得是字面量
+
+输出严格 JSON，不要 markdown：
+{"verdict":"CLEAN|BLOCK","effects":["..."],"reasons":["file:line 说明"],"confidence":0.0-1.0}
+只有在所有 effects 都属于允许集合、且没有违反硬性约束时才 CLEAN；不确定就 BLOCK。"""
+
+
+def llm_judge(files: list[dict], rules: Rules, model: str, base: str, key: str) -> dict:
+    budget, chunks = 60000, []
+    for f in files:
+        patch = f.get("patch") or "(无 patch：二进制/过大)"
+        if len(patch) > 8000:
+            patch = patch[:8000] + "\n... (截断)"
+        chunk = f"### {f['filename']} ({f.get('status')}, +{f.get('additions')}/-{f.get('deletions')})\n{patch}"
+        budget -= len(chunk)
+        if budget < 0:
+            chunks.append("...(剩余文件因预算截断)")
+            break
+        chunks.append(chunk)
+    user = "改动文件：\n" + "\n".join(chunks)
+    payload = {"model": model, "temperature": 0,
+               "messages": [{"role": "system", "content": PROMPT},
+                            {"role": "user", "content": user}]}
+    req = urllib.request.Request(
+        base.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                 "x-api-key": key, "Accept": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = json.loads(resp.read().decode())
+    text = data["choices"][0]["message"]["content"] or ""
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError(f"模型没有返回 JSON：{text[:200]}")
+    return json.loads(m.group(0))
+
+
+def apply_ai_verdict(ai: dict, rules: Rules) -> dict:
+    effects = [e for e in (ai.get("effects") or []) if isinstance(e, str)]
+    verdict = (ai.get("verdict") or "").upper()
+    reasons = [str(r)[:200] for r in (ai.get("reasons") or [])][:6]
+    denied = sorted(set(effects) & rules.denied_effects) or sorted(set(effects) - rules.allowed_effects)
+    if denied or verdict != "CLEAN":
+        return {"tier": "L1", "verdict": "HUMAN", "effects": effects, "action": "human",
+                "reasons": reasons + [f"效果不在允许集合：{', '.join(denied)}"] if denied else reasons}
+    return {"tier": "L1", "verdict": "CLEAN", "effects": effects, "reasons": reasons,
+            "action": "auto-approve", "confidence": ai.get("confidence")}
+
+
+# --------------------------------------------------------------------------- 输出
+
+def render_md(result: dict, repo: str, pr: int) -> str:
+    icon = {"CLEAN": "✅", "HUMAN": "🖐", "BLOCK": "⛔", "CANNOT_JUDGE": "❔"}.get(result["verdict"], "•")
+    lines = [
+        MARKER,
+        f"## {icon} PR 分流（shadow）：`{result['tier']}` → {result['action']}",
+        "",
+        f"- PR：`{repo}#{pr}`",
+        f"- 判定层：**{result['tier']}**（L0 固定规则 / L1 模型 / L2 人工）",
+        f"- 效果：`{', '.join(result.get('effects') or []) or 'n/a'}`",
+        f"- 结论：**{result['verdict']}**"
+        + (f"（置信度 {result['confidence']:.2f}）" if isinstance(result.get("confidence"), (int, float)) else ""),
+        "",
+    ]
+    if result.get("reasons"):
+        lines.append("依据：")
+        lines += [f"- {r}" for r in result["reasons"]]
+        lines.append("")
+    lines += [
+        "> shadow 模式：本检查只判定、不 approve、不 merge。"
+        "L2 路径写死在脚本里，模型无权降级。",
+    ]
+    return "\n".join(lines)
+
+
+def upsert_comment(repo: str, pr: int, body: str) -> None:
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
+        fh.write(body)
+        path = fh.name
+    try:
+        comments = json.loads(gh("api", f"repos/{repo}/issues/{pr}/comments?per_page=100"))
+        mine = next((c for c in comments if (c.get("body") or "").lstrip().startswith(MARKER)), None)
+        if mine:
+            gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{mine['id']}", "-F", f"body=@{path}")
+        else:
+            gh("api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-F", f"body=@{path}")
+    finally:
+        os.unlink(path)
+
+
+# --------------------------------------------------------------------------- 主流程
+
+def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: str | None) -> dict:
+    import yaml  # 只在真正跑的时候需要
+
+    rules = Rules(yaml.safe_load(open(rules_path, encoding="utf-8")))
+    files = pr_files(repo, pr)
+    result = classify(files, rules)
+
+    if result["action"] == "judge":
+        key = os.environ.get("OPENCODE_API_KEY") or os.environ.get("LITELLM_API_KEY") or ""
+        base = os.environ.get("TRIAGE_LLM_BASE_URL") or os.environ.get("LITELLM_BASE_URL") \
+            or "https://opencode.ai/inference/go/openai/v1"
+        mdl = (model or os.environ.get("TRIAGE_MODEL") or "beam-free")
+        if mdl.startswith("opencode-go/"):
+            mdl = mdl.split("/", 1)[1]
+        if not key:
+            result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
+                      "reasons": ["缺少模型凭据（OPENCODE_API_KEY/LITELLM_API_KEY），fail-closed"]}
+        else:
+            try:
+                result = apply_ai_verdict(llm_judge(files, rules, mdl, base, key), rules)
+            except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
+                result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
+                          "reasons": [f"模型判定失败，fail-closed：{type(exc).__name__}: {exc}"[:300]]}
+
+    result["file_count"] = len(files)
+    result["changed_lines"] = sum(int(f.get("additions", 0)) + int(f.get("deletions", 0)) for f in files)
+    result["mode"] = mode
+    body = render_md(result, repo, pr)
+    if comment:
+        upsert_comment(repo, pr, body)
+    return {"result": result, "markdown": body}
+
+
+# --------------------------------------------------------------------------- selftest
+
+def selftest() -> int:
+    R = Rules({
+        "limits": {"max_files": 3, "max_changed_lines": 50},
+        "l0": {
+            "globs": ["docs/**", "iac/terraform/cloudflare/**"],
+            "ref_only_globs": ["clusters/k3s/git-docker-images.yaml", "clusters/k3s/helmrelease-*.yaml"],
+            "generated_globs": ["clusters/k3s/git-docker-images.yaml"],
+        },
+        "reference_line_patterns": [r"^\s*[-+]?\s*(?:tag|digest|version|revision|newTag|image|interval):"],
+        "l2": {"globs": [".github/**", "acl/**", "k8s/kyverno*/**", "clusters/k3s/rbac-*.yaml", "renovate.json"]},
+        "effects": {"allowed": ["reference", "spec", "docs"],
+                    "denied": ["executor", "access", "secrets", "structure", "destructive"]},
+    })
+
+    def f(name, status="modified", patch="", adds=1, dels=1):
+        return {"filename": name, "status": status, "patch": patch,
+                "additions": adds, "deletions": dels}
+
+    cases = [
+        ("docs only", [f("docs/a.md", patch="+hello")], "L0", "CLEAN"),
+        ("cf tf", [f("iac/terraform/cloudflare/dns.tf", patch='-  name = "a"')], "L0", "CLEAN"),
+        ("digest only", [f("clusters/k3s/git-docker-images.yaml",
+                           patch='-    digest: sha256:aa\n+    digest: sha256:bb')], "L0", "CLEAN"),
+        ("helm tag only", [f("clusters/k3s/helmrelease-x.yaml",
+                             patch='-      tag: 1.0\n+      tag: 1.1')], "L0", "CLEAN"),
+        ("helm adds env", [f("clusters/k3s/helmrelease-x.yaml",
+                             patch='+      env:\n+        - name: X')], "L1", "CANNOT_JUDGE"),
+        ("workflow", [f(".github/workflows/x.yml", patch="+on: push")], "L2", "HUMAN"),
+        ("kyverno", [f("k8s/kyverno-policies/p.yaml", patch="+x")], "L2", "HUMAN"),
+        ("rbac", [f("clusters/k3s/rbac-agents.yaml", patch="+x")], "L2", "HUMAN"),
+        ("acl", [f("acl/policy.hujson", patch="+x")], "L2", "HUMAN"),
+        ("oversize", [f("docs/%d.md" % i, patch="+x") for i in range(4)], "L1", "HUMAN"),
+        ("deleted helmrelease", [f("clusters/k3s/helmrelease-x.yaml", status="removed")], "L1", "CANNOT_JUDGE"),
+        ("binary patch", [f("clusters/k3s/git-docker-images.yaml", patch=None)], "L1", "CANNOT_JUDGE"),
+        ("mixed docs+script", [f("docs/a.md", patch="+x"), f("scripts/new.sh", patch="+#!/bin/sh")], "L1", "PENDING_AI"),
+        ("empty pr", [], "L1", "CANNOT_JUDGE"),
+        ("renovate config", [f("renovate.json", patch='+  "automerge": true')], "L2", "HUMAN"),
+    ]
+    bad = 0
+    for name, files, tier, verdict in cases:
+        got = classify(files, R)
+        ok = got["tier"] == tier and got["verdict"] == verdict
+        bad += 0 if ok else 1
+        print(f"{'ok ' if ok else 'FAIL'} {name:22s} -> {got['tier']}/{got['verdict']} (expect {tier}/{verdict})")
+    print(f"selftest: {len(cases) - bad}/{len(cases)} passed")
+    return 0 if bad == 0 else 1
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo")
+    ap.add_argument("--pr", type=int)
+    ap.add_argument("--rules", default="ops/pr-triage-rules.yaml")
+    ap.add_argument("--mode", default="shadow", choices=["shadow", "enforce"])
+    ap.add_argument("--comment", action="store_true")
+    ap.add_argument("--out")
+    ap.add_argument("--model")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv[1:])
+
+    if args.selftest:
+        return selftest()
+    if not args.repo or not args.pr:
+        ap.error("--repo 和 --pr 必填")
+
+    try:
+        out = run(args.repo, args.pr, args.rules, args.mode, args.comment, args.model)
+    except Exception as exc:  # noqa: BLE001
+        print(f"triage failed (fail-closed): {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(out["result"], ensure_ascii=False, indent=2))
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(out["markdown"])
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(out["markdown"] + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
