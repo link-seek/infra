@@ -320,13 +320,8 @@ def model_config(model_env: str | None) -> tuple[str, str]:
     return raw, ""
 
 
-def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: str | None) -> dict:
-    import yaml  # 只在真正跑的时候需要
-
-    rules = Rules(yaml.safe_load(open(rules_path, encoding="utf-8")))
-    files = pr_files(repo, pr)
+def decide(files: list[dict], rules: Rules, model: str | None = None) -> dict:
     result = classify(files, rules)
-
     if result["action"] == "judge":
         key = os.environ.get("OPENCODE_API_KEY") or os.environ.get("LITELLM_API_KEY") or ""
         mdl, cfg_base = model_config(model or os.environ.get("TRIAGE_MODEL"))
@@ -346,14 +341,61 @@ def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: st
             except Exception as exc:  # noqa: BLE001 - fail-closed 是设计
                 result = {"tier": "L1", "verdict": "CANNOT_JUDGE", "effects": [], "action": "human",
                           "reasons": [f"模型判定失败，fail-closed：{type(exc).__name__}: {exc}"[:300]]}
-
     result["file_count"] = len(files)
     result["changed_lines"] = sum(int(f.get("additions", 0)) + int(f.get("deletions", 0)) for f in files)
+    return result
+
+
+def load_rules(path: str) -> Rules:
+    import yaml  # 只在真正跑的时候需要
+
+    return Rules(yaml.safe_load(open(path, encoding="utf-8")))
+
+
+def run(repo: str, pr: int, rules_path: str, mode: str, comment: bool, model: str | None) -> dict:
+    rules = load_rules(rules_path)
+    files = pr_files(repo, pr)
+    result = decide(files, rules, model)
     result["mode"] = mode
     body = render_md(result, repo, pr)
     if comment:
         upsert_comment(repo, pr, body)
     return {"result": result, "markdown": body}
+
+
+def calibrate(repo: str, rules_path: str, limit: int, model: str | None) -> dict:
+    """复盘最近 limit 个已合并 PR：只统计，不写评论。"""
+    rules = load_rules(rules_path)
+    prs = json.loads(gh("api", f"repos/{repo}/pulls?state=closed&per_page={limit}&sort=updated&direction=desc"))
+    rows = []
+    for p in prs:
+        if not p.get("merged_at"):
+            continue
+        files = pr_files(repo, p["number"])
+        r = decide(files, rules, model)
+        r["pr"] = p["number"]
+        r["title"] = (p.get("title") or "")[:50]
+        rows.append(r)
+    counts = {}
+    for r in rows:
+        counts[f"{r['tier']}/{r['verdict']}"] = counts.get(f"{r['tier']}/{r['verdict']}", 0) + 1
+    auto = sum(1 for r in rows if r["action"] == "auto-approve")
+    md = [MARKER, "## 📊 pr-triage 周校准", "",
+          f"- 样本：最近 {len(rows)} 个已合并 PR",
+          f"- 自动通过：**{auto}**（{round(auto * 100 / max(len(rows), 1))}%）",
+          "", "| 判定 | 数量 |", "|---|---|"]
+    md += [f"| {k} | {v} |" for k, v in sorted(counts.items())]
+    md += ["", "| PR | 层 | 结论 | 效果 | 标题 |", "|---|---|---|---|---|"]
+    md += [f"| #{r['pr']} | {r['tier']} | {r['verdict']} | {', '.join(r.get('effects') or [])} | {r['title']} |"
+           for r in rows]
+    body = "\n".join(md)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(body + "\n")
+    if os.environ.get("CALIBRATE_OUT"):
+        with open(os.environ["CALIBRATE_OUT"], "w", encoding="utf-8") as fh:
+            fh.write(body)
+    return {"counts": counts, "auto": auto, "total": len(rows), "markdown": body}
 
 
 # --------------------------------------------------------------------------- selftest
@@ -416,10 +458,22 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out")
     ap.add_argument("--model")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--calibrate", action="store_true", help="复盘最近 N 个已合并 PR")
+    ap.add_argument("--limit", type=int, default=20)
     args = ap.parse_args(argv[1:])
 
     if args.selftest:
         return selftest()
+    if args.calibrate:
+        if not args.repo:
+            ap.error("--calibrate 需要 --repo")
+        try:
+            out = calibrate(args.repo, args.rules, args.limit, args.model)
+        except Exception as exc:  # noqa: BLE001
+            print(f"calibrate failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({k: out[k] for k in ("counts", "auto", "total")}, ensure_ascii=False, indent=2))
+        return 0
     if not args.repo or not args.pr:
         ap.error("--repo 和 --pr 必填")
 
