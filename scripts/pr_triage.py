@@ -219,16 +219,19 @@ PROMPT = """你是 PR 分流器。只判断「这个 PR 的改动效果属于哪
 
 
 def llm_judge(files: list[dict], rules: Rules, model: str, base: str, key: str) -> dict:
+    # fail-closed：只要有一个文件放不下（单文件 8k / 总预算 60k），就拒绝审阅、转人工。
+    # 绝不截断后继续判——截掉的部分可能正好藏着密钥或危险改动。
     budget, chunks = 60000, []
     for f in files:
-        patch = f.get("patch") or "(无 patch：二进制/过大)"
+        patch = f.get("patch")
+        if patch is None:
+            raise ValueError(f"{f['filename']}: 没有 patch（二进制/过大），拒绝部分审阅")
         if len(patch) > 8000:
-            patch = patch[:8000] + "\n... (截断)"
+            raise ValueError(f"{f['filename']}: patch {len(patch)} 字符超过单文件上限 8000，拒绝截断审阅")
         chunk = f"### {f['filename']} ({f.get('status')}, +{f.get('additions')}/-{f.get('deletions')})\n{patch}"
+        if len(chunk) > budget:
+            raise ValueError(f"{f['filename']}: 超出总预算，拒绝部分审阅")
         budget -= len(chunk)
-        if budget < 0:
-            chunks.append("...(剩余文件因预算截断)")
-            break
         chunks.append(chunk)
     user = "改动文件：\n" + "\n".join(chunks)
     payload = {"model": model, "temperature": 0,
@@ -444,7 +447,20 @@ def selftest() -> int:
         ok = got["tier"] == tier and got["verdict"] == verdict
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'FAIL'} {name:22s} -> {got['tier']}/{got['verdict']} (expect {tier}/{verdict})")
-    print(f"selftest: {len(cases) - bad}/{len(cases)} passed")
+    # 预算护栏：超单文件上限必须抛错（fail-closed），不能静默截断
+    try:
+        llm_judge([{"filename": "x.yaml", "status": "modified", "patch": "a" * 9000,
+                    "additions": 1, "deletions": 0}], R, "m", "http://127.0.0.1:1", "k")
+        budget_ok = False
+        why = "静默截断（fail-open）"
+    except ValueError:
+        budget_ok = True
+        why = "超限抛错"
+    bad += 0 if budget_ok else 1
+    print(f"{'ok ' if budget_ok else 'FAIL'} {'budget guard':22s} -> {why}")
+
+    total = len(cases) + 1
+    print(f"selftest: {total - bad}/{total} passed")
     return 0 if bad == 0 else 1
 
 
