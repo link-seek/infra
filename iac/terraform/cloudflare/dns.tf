@@ -36,26 +36,6 @@ resource "cloudflare_dns_record" "xieyucheng_top_7" {
   zone_id = "f46e66f694af4a9e8f8830d0673822b9"
 }
 
-# __generated__ by Terraform from "f46e66f694af4a9e8f8830d0673822b9/0df65535246f56687baf12b447812d0b"
-resource "cloudflare_dns_record" "xieyucheng_top_5" {
-  comment                 = null
-  content                 = "ffc3e65b-b970-44ca-ad8b-866b643d515d.cfargotunnel.com"
-  data                    = null
-  include_shadow_metadata = false
-  name                    = "api.xieyucheng.top"
-  priority                = null
-  private_routing         = null
-  proxied                 = true
-  settings = {
-    flatten_cname = false
-    ipv4_only     = false
-    ipv6_only     = false
-  }
-  tags    = []
-  ttl     = 1
-  type    = "CNAME"
-  zone_id = "f46e66f694af4a9e8f8830d0673822b9"
-}
 
 # __generated__ by Terraform from "f46e66f694af4a9e8f8830d0673822b9/29f8646f556b17222ce7d7abb3802f24"
 resource "cloudflare_dns_record" "xieyucheng_top_15" {
