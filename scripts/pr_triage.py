@@ -266,9 +266,17 @@ def apply_ai_verdict(ai: dict, rules: Rules, hint: list[str] | None = None) -> d
     if hint:
         reasons = [f"规则线索：{h}" for h in hint] + reasons
     denied = sorted(set(effects) & rules.denied_effects) or sorted(set(effects) - rules.allowed_effects)
-    if denied or verdict != "CLEAN":
+    # 空 effects 不能当 CLEAN：模型没做分类就不批
+    if not effects or denied or verdict != "CLEAN":
+        extra = []
+        if not effects:
+            extra.append("模型未给出效果分类，按不确定处理")
+        if denied:
+            extra.append(f"效果不在允许集合：{', '.join(denied)}")
+        if verdict != "CLEAN":
+            extra.append(f"模型结论为 {verdict or '空'}")
         return {"tier": "L1", "verdict": "HUMAN", "effects": effects, "action": "human",
-                "reasons": reasons + [f"效果不在允许集合：{', '.join(denied)}"] if denied else reasons}
+                "reasons": reasons + extra}
     return {"tier": "L1", "verdict": "CLEAN", "effects": effects, "reasons": reasons,
             "action": "auto-approve", "confidence": ai.get("confidence")}
 
@@ -462,6 +470,19 @@ def selftest() -> int:
         ok = got["tier"] == tier and got["verdict"] == verdict
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'FAIL'} {name:22s} -> {got['tier']}/{got['verdict']} (expect {tier}/{verdict})")
+    # 模型结论护栏：空 effects / 越界 effects / 非 CLEAN 都不能批
+    guard_cases = [
+        ({"verdict": "CLEAN", "effects": []}, "HUMAN"),
+        ({"verdict": "CLEAN", "effects": ["spec"]}, "CLEAN"),
+        ({"verdict": "CLEAN", "effects": ["structure"]}, "HUMAN"),
+        ({"verdict": "BLOCK", "effects": ["spec"]}, "HUMAN"),
+    ]
+    for ai, expect in guard_cases:
+        got = apply_ai_verdict(ai, R)["verdict"]
+        ok = got == expect
+        bad += 0 if ok else 1
+        print(f"{'ok ' if ok else 'FAIL'} {'ai guard ' + str(ai['effects']):22s} -> {got} (expect {expect})")
+
     # 预算护栏：超单文件上限必须抛错（fail-closed），不能静默截断
     try:
         llm_judge([{"filename": "x.yaml", "status": "modified", "patch": "a" * 9000,
@@ -474,7 +495,7 @@ def selftest() -> int:
     bad += 0 if budget_ok else 1
     print(f"{'ok ' if budget_ok else 'FAIL'} {'budget guard':22s} -> {why}")
 
-    total = len(cases) + 1
+    total = len(cases) + 1 + len(guard_cases)
     print(f"selftest: {total - bad}/{total} passed")
     return 0 if bad == 0 else 1
 

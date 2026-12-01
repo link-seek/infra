@@ -32,7 +32,7 @@ L2 列表写死在规则文件里，脚本不做「AI 说可以就降级」这�
 - 每个 PR 会有一条 sticky 评论（标记 `<!-- pr-triage -->`），内容 = 层 / 效果 / 结论 / 依据；
 - job summary 里同样有一份；
 - 复盘历史 PR：`gh workflow run pr-triage.yml -f pr=<number>`（不写评论）；
-- 规则回归：`python3 scripts/pr_triage.py --selftest`（15 例，工作流每次都跑）。
+- 规则回归：`python3 scripts/pr_triage.py --selftest`（20 例，工作流每次都跑）。
 
 ## 校准记录
 
