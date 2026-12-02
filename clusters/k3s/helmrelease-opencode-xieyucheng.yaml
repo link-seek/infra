@@ -25,7 +25,12 @@ spec:
     appLabel: opencode
     image:
       repository: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-tools
-      digest: sha256:e3ecd5a610158db70d8b512c2885def650f8dc3fcc2c58e8cfc94ac375309e16
+      digest: sha256:ae9658c3acb96d2ad6f1ebcea49230fa10ccf0918debb9a6e3a115a6e6569c6a
+    # 静态 CLI 与主镜像分开发版（tools 线；chart 0.2.4 起支持）。
+    tools:
+      enabled: true
+      image:
+        digest: sha256:7a635a3c6926242c10546c8e831989d3e070199abebc5ab6267e9d1606f09b35
     env:
     - name: PIPELINE_MANAGED
       value: 'true'
