@@ -2,11 +2,14 @@ name: rotate-opencode-key
 
 # OpenCode Zen key 轮换（GH org secret -> 生产），补齐"改一处、点一下、全自动"的缺口：
 #   1) runner 上直打 opencode.ai 验新 key 可用（401/403 即中止，绝不动生产）；
-#   2) SSH 控制节点跑 scripts/rotate_opencode_key.py（值走 stdin，不落日志/命令行）：
+#   2) SSH 控制节点跑 scripts/rotate_opencode_key.py（值走 stdin，不落日志/命令行）；
 #      Infisical 3 个 opencode 项目 LITELLM_API_KEY + cognee-trial-env（merge patch 保留其他键）；
 #   3) 生效全自动：InfisicalSecret 30s 同步 -> reloader 滚动重启 opencode；cognee 手动 rollout restart。
 # 默认 dry-run（零变更）；apply=true 才变更。影响面与回滚法见引入 PR 描述。
 # 注意：apply 后 opencode 三实例会滚动重启（含正在跑的 agent 会话，属预期）。
+# 探针要点（2026-12-03 实测）：Go 基座要求 agent UA + x-opencode-session（console/go 明说
+# 无 session 不能用 Go 模型）；模型用裸名（不带 provider 前缀）；400=模型名被拒但鉴权已过，
+# 401/403 才是 key 无效。默认探针模型 deepseek-v4.1-flash-1017（额度大档、不限区）。
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +22,10 @@ on:
         type: choice
         default: hw41
         options: [hw41, hw21, hw69]
+      probe_model:
+        description: "验 key 用的 Go 模型（裸名，不带 provider 前缀）"
+        type: string
+        default: "deepseek-v4.1-flash-1017"
 
 permissions:
   contents: read
@@ -45,11 +52,11 @@ jobs:
           set -euo pipefail
           [ -n "${NEW_KEY:-}" ] || { echo "FAIL: org secret OPENCODE_API_KEY 未配"; exit 1; }
           echo "::add-mask::$NEW_KEY"
-          MODEL="$(printf '%s' "$OPENCODE_MODEL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("cli",""))')"
+          MODEL="${{ inputs.probe_model }}"
           API_BASE="$(printf '%s' "$OPENCODE_MODEL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("apiBase",""))')"
-          [ -n "$MODEL" ] && [ -n "$API_BASE" ] || { echo "FAIL: vars.OPENCODE_MODEL 缺 cli/apiBase"; exit 1; }
+          [ -n "$API_BASE" ] || API_BASE="https://opencode.ai/inference/go/openai/v1"
           probe() {
-            curl -sS -m 90 -o /tmp/resp.json -w '%{http_code}' \
+            curl -sS -m 90 -A "opencode/2.4.3" -o /tmp/resp.json -w '%{http_code}' \
               -H "Authorization: Bearer $NEW_KEY" -H "Content-Type: application/json" \
               -H "x-opencode-session: ci-rotate-$GITHUB_RUN_ID" \
               -d "$1" "$API_BASE/chat/completions"
@@ -62,6 +69,8 @@ jobs:
           case "$code" in
             200) echo "KEY-VALID (200)";;
             429) echo "KEY-VALID (429 限流，鉴权已过)";;
+            400) echo "KEY-VALID (400 模型名被拒但鉴权已过；401 才是 key 无效)";;
+            401|403) echo "FAIL: 新 key 鉴权失败 http=$code"; head -c 400 /tmp/resp.json 2>/dev/null || true; echo; exit 1;;
             *) echo "FAIL: 新 key 验证失败 http=$code"; head -c 400 /tmp/resp.json 2>/dev/null || true; echo; exit 1;;
           esac
 
