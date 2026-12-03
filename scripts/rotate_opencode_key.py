@@ -161,9 +161,34 @@ def k8s_patch_secret_key(ns, name, key, value):
             pass
 
 
-def pod_env_fp(ns, deploy, envname):
-    r = kubectl(["-n", ns, "exec", "deploy/" + deploy, "--", "sh", "-c",
-                 'printf %%s "$%s" | sha256sum' % envname])
+def find_env_container(ns, deploy, secret_name, key):
+    """找到引用 <secret>/<key> 的容器名。
+
+    多容器 Deployment 必须 -c 指定容器：kubectl exec deploy/X 默认进第一个容器，
+    而 key 可能挂在别的容器上（实测坑：cognee 的 LLM_API_KEY 在 cognee-api，
+    第一个容器 cognee-mcp 没有 → exec 验证永远 MISMATCH）。
+    """
+    r = kubectl(["-n", ns, "get", "deploy", deploy, "-o", "json"])
+    if r.returncode != 0:
+        return None
+    try:
+        d = json.loads(r.stdout)
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            for e in (c.get("env") or []):
+                ref = (e.get("valueFrom") or {}).get("secretKeyRef") or {}
+                if ref.get("name") == secret_name and ref.get("key") == key:
+                    return c["name"]
+    except Exception:
+        return None
+    return None
+
+
+def pod_env_fp(ns, deploy, envname, container=None):
+    args = ["-n", ns, "exec", "deploy/" + deploy]
+    if container:
+        args += ["-c", container]
+    r = kubectl(args + ["--", "sh", "-c",
+                        'printf %%s "$%s" | sha256sum' % envname])
     if r.returncode != 0:
         return None
     parts = (r.stdout or "").split()
@@ -180,10 +205,10 @@ def wait_secret(ns, sec, key, want_fp, timeout_s):
     return False
 
 
-def wait_pod_env(ns, deploy, envname, want_fp, timeout_s):
+def wait_pod_env(ns, deploy, envname, container, want_fp, timeout_s):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if pod_env_fp(ns, deploy, envname) == want_fp:
+        if pod_env_fp(ns, deploy, envname, container) == want_fp:
             return True
         time.sleep(POLL_S)
     return False
@@ -265,24 +290,29 @@ def main():
         return 1
 
     # 4) 生效验证：cognee 手动 rollout restart；opencode 靠 reloader；最后验 Pod env 指纹
+    #    （多容器 Deployment：先定位引用该 secret key 的容器，exec 必须 -c 指定）
     for kind, ns, sec, deps, envname, cur_fp, action in plan:
+        cont = find_env_container(ns, deps[0], sec, KEY)
+        if cont is None:
+            print("[verify]    %-22s deploy/%s 无容器引用 %s/%s，跳过 env 验证" % (ns, deps[0], sec, KEY))
+            continue
         if action == "SKIP":
-            got = pod_env_fp(ns, deps[0], envname)
+            got = pod_env_fp(ns, deps[0], envname, cont)
             print("[verify]    %-22s 值未变，pod env %s" % (ns, "一致" if got == new_fp else "未验/不一致"))
             continue
         if kind == "k8s":
             for d in deps:
                 r = kubectl(["-n", ns, "rollout", "restart", "deploy/" + d])
                 print("[restart]   %s/%s %s" % (ns, d, "OK" if r.returncode == 0 else "FAIL"))
-        ok = wait_pod_env(ns, deps[0], envname, new_fp, PODENV_TIMEOUT_S)
+        ok = wait_pod_env(ns, deps[0], envname, cont, new_fp, PODENV_TIMEOUT_S)
         if not ok:
             # 兜底：reloader 失灵时手动滚动一次再验（自愈）
             print("[fallback]  %s 手动 rollout restart 后重验" % ns)
             kubectl(["-n", ns, "rollout", "restart", "deploy/" + deps[0]])
             kubectl(["-n", ns, "rollout", "status", "deploy/" + deps[0],
                      "--timeout=%ds" % ROLLOUT_TIMEOUT_S])
-            ok = wait_pod_env(ns, deps[0], envname, new_fp, 60)
-        print("[verify]    %-22s pod env %s" % (ns, "OK(新 key 已生效)" if ok else "MISMATCH"))
+            ok = wait_pod_env(ns, deps[0], envname, cont, new_fp, 60)
+        print("[verify]    %-22s pod env %s (container=%s)" % (ns, "OK(新 key 已生效)" if ok else "MISMATCH", cont))
         if not ok:
             failed.append("%s pod env 未更新到新 key" % ns)
 
