@@ -1,0 +1,105 @@
+name: rotate-opencode-key
+
+# OpenCode Zen key 轮换（GH org secret -> 生产），补齐"改一处、点一下、全自动"的缺口：
+#   1) runner 上直打 opencode.ai 验新 key 可用（401/403 即中止，绝不动生产）；
+#   2) SSH 控制节点跑 scripts/rotate_opencode_key.py（值走 stdin，不落日志/命令行）：
+#      Infisical 3 个 opencode 项目 LITELLM_API_KEY + cognee-trial-env（merge patch 保留其他键）；
+#   3) 生效全自动：InfisicalSecret 30s 同步 -> reloader 滚动重启 opencode；cognee 手动 rollout restart。
+# 默认 dry-run（零变更）；apply=true 才变更。影响面与回滚法见引入 PR 描述。
+# 注意：apply 后 opencode 三实例会滚动重启（含正在跑的 agent 会话，属预期）。
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "true=实际变更；false=dry-run（默认）"
+        type: boolean
+        default: false
+      node:
+        description: "控制节点（跑 k3s kubectl + Infisical API）"
+        type: choice
+        default: hw41
+        options: [hw41, hw21, hw69]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rotate-opencode-key
+  cancel-in-progress: false
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TS_API_KEY: ${{ secrets.TS_API_KEY }}
+      SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+      NEW_KEY: ${{ secrets.OPENCODE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 验新 key（直打 opencode.ai，fail 即中止不动生产）
+        env:
+          OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+        run: |
+          set -euo pipefail
+          [ -n "${NEW_KEY:-}" ] || { echo "FAIL: org secret OPENCODE_API_KEY 未配"; exit 1; }
+          echo "::add-mask::$NEW_KEY"
+          MODEL="$(printf '%s' "$OPENCODE_MODEL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("cli",""))')"
+          API_BASE="$(printf '%s' "$OPENCODE_MODEL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("apiBase",""))')"
+          [ -n "$MODEL" ] && [ -n "$API_BASE" ] || { echo "FAIL: vars.OPENCODE_MODEL 缺 cli/apiBase"; exit 1; }
+          probe() {
+            curl -sS -m 90 -o /tmp/resp.json -w '%{http_code}' \
+              -H "Authorization: Bearer $NEW_KEY" -H "Content-Type: application/json" \
+              -H "x-opencode-session: ci-rotate-$GITHUB_RUN_ID" \
+              -d "$1" "$API_BASE/chat/completions"
+          }
+          code="$(probe '{"model":"'"$MODEL"'","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}')"
+          if [ "$code" = "400" ]; then
+            code="$(probe '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"ping"}]}')"
+          fi
+          echo "probe http=$code model=$MODEL"
+          case "$code" in
+            200) echo "KEY-VALID (200)";;
+            429) echo "KEY-VALID (429 限流，鉴权已过)";;
+            *) echo "FAIL: 新 key 验证失败 http=$code"; head -c 400 /tmp/resp.json 2>/dev/null || true; echo; exit 1;;
+          esac
+
+      - name: 进 tailnet（现场 mint 临时 key）
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          TSKEY="$(printf '%s' "${TS_API_KEY:-}" | tr -d '\r\n ')"
+          [ -n "$TSKEY" ] || { echo "FAIL: TS_API_KEY 未配"; exit 1; }
+          echo "::add-mask::$TSKEY"
+          MINTED="$(curl -sS -m 30 -X POST -H "Authorization: Bearer $TSKEY" -H 'Content-Type: application/json' \
+            -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["tag:github"]}}},"expirySeconds":3600}' \
+            https://api.tailscale.com/api/v2/tailnet/-/keys | python3 -c 'import json,sys; print(json.load(sys.stdin).get("key",""))')"
+          [ -n "$MINTED" ] || { echo "FAIL: 临时 key mint 失败"; exit 1; }
+          echo "::add-mask::$MINTED"
+          timeout 120 sudo tailscale up --authkey="$MINTED" --hostname="ci-rotatekey-$GITHUB_RUN_ID" --accept-routes=false --accept-dns=false
+
+      - name: 跑轮换脚本（值走 stdin，不落日志）
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_KEY:-}" ] || { echo "FAIL: PROD_SSH_KEY 未配"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/ci_key && chmod 600 ~/.ssh/ci_key
+          case "${{ inputs.node }}" in
+            hw41) H="100.73.182.4";;
+            hw21) H="100.100.246.95";;
+            hw69) H="100.93.119.21";;
+            *) echo "FAIL: 未知节点"; exit 1;;
+          esac
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/ci_key"
+          ssh $SOPT root@"$H" 'mkdir -p /tmp/rotatekey && chmod 700 /tmp/rotatekey'
+          scp $SOPT scripts/rotate_opencode_key.py root@"$H":/tmp/rotatekey/
+          FLAG=""
+          if [ "${{ inputs.apply }}" = "true" ]; then FLAG="--apply"; fi
+          printf '%s' "$NEW_KEY" | ssh $SOPT root@"$H" "python3 /tmp/rotatekey/rotate_opencode_key.py $FLAG"
+          ssh $SOPT root@"$H" 'rm -rf /tmp/rotatekey' || true
+          shred -u ~/.ssh/ci_key || true
+
+      - name: 退出 tailnet
+        if: always()
+        run: sudo tailscale logout || true
