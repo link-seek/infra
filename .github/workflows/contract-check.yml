@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 jobs:
-  verify-pin:
+  # job 名必须与 branch protection 的 required status 一致（contexts: hygiene / schema / contract-check）。
+  # 之前叫 verify-pin，导致 required check 永远「Expected」，每次只能 admin 绕过合并。
+  contract-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
