@@ -1,0 +1,166 @@
+name: cleanup-migration-leftovers
+
+# 一次性清理（infra#925 + #948）：NFS 迁移后 hostPath 残留 + mem→Cognee 冷备份。
+# 安全设计：
+#   - 路径全写死（不接受任意路径输入），只删两个 issue 里列出的目录；
+#   - 默认 dry-run；apply=true 必须同时给 confirm=delete-legacy-copies；
+#   - 删前门：仍有运行中 Pod 以 hostPath 挂这些目录 → fail，不删；
+#   - 删后验：目录不存在 + 三实例 Pod 仍 Running + 数据目录仍在。
+# 一次性用途，跑完可删本 workflow。
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "false=dry-run（默认）；true=实际删除"
+        type: boolean
+        default: false
+      confirm:
+        description: "apply=true 时必须填 delete-legacy-copies"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cleanup-migration-leftovers
+  cancel-in-progress: false
+
+env:
+  NODES: "100.100.246.95 100.73.182.4 100.93.119.21"
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TS_API_KEY: ${{ secrets.TS_API_KEY }}
+      SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+      APPLY: ${{ inputs.apply }}
+      CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 参数门
+        run: |
+          set -euo pipefail
+          if [ "$APPLY" = "true" ] && [ "$CONFIRM" != "delete-legacy-copies" ]; then
+            echo "FAIL: apply=true 需要 confirm=delete-legacy-copies"; exit 1
+          fi
+          echo "mode=$([ "$APPLY" = "true" ] && echo APPLY || echo DRY-RUN)"
+
+      - name: runner 进 tailnet（临时 key）
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          TSKEY="$(printf '%s' "${TS_API_KEY:-}" | tr -d '\r\n ')"
+          MINTED="$(curl -sS -m 30 -X POST -H "Authorization: Bearer $TSKEY" -H 'Content-Type: application/json' \
+            -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["tag:github"]}}},"expirySeconds":7200}' \
+            https://api.tailscale.com/api/v2/tailnet/-/keys | python3 -c "import json,sys; print(json.load(sys.stdin).get('key',''))")"
+          [ -n "$MINTED" ] || { echo "FAIL: CI key mint 失败"; exit 1; }
+          echo "::add-mask::$MINTED"
+          timeout 120 sudo tailscale up --authkey="$MINTED" --hostname="ci-cleanup-$GITHUB_RUN_ID" --accept-routes=false --accept-dns=false
+          tailscale status | head -8
+
+      - name: 预检（只读）
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/ci_key && chmod 600 ~/.ssh/ci_key
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -i ~/.ssh/ci_key"
+          echo "===== 逐节点：LAN IP + 残留目录 ====="
+          for H in $NODES; do
+            echo "--- $H ---"
+            ssh $SOPT "root@$H" 'LAN="$(ip -4 -o addr show | awk "{print \$4}" | cut -d/ -f1 | grep "^192\.168\.1\." | head -1)"; echo "HOST=$(hostname) LAN=${LAN:-none}"; for d in /var/lib/opencode-team /var/lib/opencode-yingxin /var/lib/opencode-xieyucheng /data/opencode-xieyucheng; do [ -e "$d" ] && du -sh "$d"; done; true' || echo "$H SSH-FAIL"
+          done
+          echo "===== 找控制节点（kubectl 可用者）====="
+          CTRL=""
+          for H in $NODES; do
+            if ssh $SOPT "root@$H" 'kubectl get nodes >/dev/null 2>&1'; then CTRL="$H"; break; fi
+          done
+          [ -n "$CTRL" ] || { echo "FAIL: 无节点可跑 kubectl"; exit 1; }
+          echo "CTRL=$CTRL"
+          echo "===== hostPath 挂载门 ====="
+          ssh $SOPT "root@$CTRL" 'kubectl get pods -A -o json' > /tmp/pods.json
+          python3 scripts/cleanup_hostpath_gate.py /tmp/pods.json
+          echo "===== Pod 现状 ====="
+          ssh $SOPT "root@$CTRL" 'kubectl get pods -A -o wide | grep -E "opencode-(xieyucheng|yingxin|team)"'
+
+      - name: 执行删除（apply=true）
+        run: |
+          set -euo pipefail
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -i ~/.ssh/ci_key"
+          del_host_path() { # host path
+            if [ "$APPLY" != "true" ]; then
+              ssh $SOPT "root@$1" "if [ -e '$2' ]; then echo 'WOULD-DELETE $2'; else echo 'SKIP(absent) $2'; fi"
+              return 0
+            fi
+            ssh $SOPT "root@$1" "rm -rf '$2'"
+            if ssh $SOPT "root@$1" "[ -e '$2' ]"; then
+              echo "FAIL: $2 仍存在"; return 1
+            fi
+            echo "DELETED $2"
+          }
+          for H in $NODES; do
+            LAN="$(ssh $SOPT "root@$H" 'ip -4 -o addr show | awk "{print \$4}" | cut -d/ -f1 | grep "^192\.168\.1\." | head -1')"
+            echo "===== $H (LAN ${LAN:-unknown}) ====="
+            case "$LAN" in
+              192.168.1.69) for d in /var/lib/opencode-team /var/lib/opencode-yingxin /data/opencode-xieyucheng; do del_host_path "$H" "$d"; done ;;
+              192.168.1.21) for d in /var/lib/opencode-yingxin /data/opencode-xieyucheng; do del_host_path "$H" "$d"; done ;;
+              192.168.1.41) for d in /data/opencode-xieyucheng /var/lib/opencode-xieyucheng /var/lib/opencode-yingxin; do del_host_path "$H" "$d"; done ;;
+              *) echo "SKIP: 未登记节点 ${LAN:-unknown}" ;;
+            esac
+          done
+
+      - name: PVC 冷备份（#948）
+        run: |
+          set -euo pipefail
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -i ~/.ssh/ci_key"
+          CTRL=""
+          for H in $NODES; do
+            if ssh $SOPT "root@$H" 'kubectl get nodes >/dev/null 2>&1'; then CTRL="$H"; break; fi
+          done
+          [ -n "$CTRL" ] || { echo "FAIL: 无节点可跑 kubectl"; exit 1; }
+          P=/root/.local/share/opencode/opencode-mem.retired-20261127
+          RC=0
+          for ns in opencode-xieyucheng opencode-yingxin; do
+            echo "--- $ns ---"
+            if ! ssh $SOPT "root@$CTRL" "kubectl -n $ns exec deploy/opencode -c opencode -- test -e $P"; then
+              echo "SKIP(absent) $ns $P"; continue
+            fi
+            if [ "$APPLY" != "true" ]; then
+              echo "WOULD-DELETE $ns $P"
+              continue
+            fi
+            ssh $SOPT "root@$CTRL" "kubectl -n $ns exec deploy/opencode -c opencode -- rm -rf $P" || RC=1
+            if ssh $SOPT "root@$CTRL" "kubectl -n $ns exec deploy/opencode -c opencode -- test -e $P"; then
+              echo "FAIL: $ns $P 仍存在"; RC=1
+            else
+              echo "DELETED $ns $P"
+            fi
+          done
+          exit $RC
+
+      - name: 删后验证
+        run: |
+          set -euo pipefail
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -i ~/.ssh/ci_key"
+          echo "===== 残留目录扫描 ====="
+          for H in $NODES; do
+            ssh $SOPT "root@$H" 'LEFT=""; for d in /var/lib/opencode-team /var/lib/opencode-yingxin /var/lib/opencode-xieyucheng /data/opencode-xieyucheng; do [ -e "$d" ] && LEFT="$LEFT $d"; done; echo "HOST=$(hostname) LEFT=${LEFT:-none}"'
+          done
+          CTRL=""
+          for H in $NODES; do
+            if ssh $SOPT "root@$H" 'kubectl get nodes >/dev/null 2>&1'; then CTRL="$H"; break; fi
+          done
+          echo "===== Pod 状态 ====="
+          ssh $SOPT "root@$CTRL" 'kubectl get pods -A | grep -E "opencode-(xieyucheng|yingxin|team)"'
+          echo "===== 数据目录仍在 ====="
+          for ns in opencode-xieyucheng opencode-yingxin; do
+            ssh $SOPT "root@$CTRL" "kubectl -n $ns exec deploy/opencode -c opencode -- sh -c 'ls -d /root/.local/share/opencode && ls /root/.local/share/opencode | head -5'"
+          done
+          if [ "$APPLY" = "true" ]; then
+            echo "VERIFY DONE（人工确认 LEFT=none 且 Pod Running）"
+          else
+            echo "DRY-RUN DONE"
+          fi
