@@ -1,0 +1,79 @@
+name: rotation-check
+
+# 凭证轮换到期检查（infra#975 决策 2B/3B 的自动提醒）。
+# 读 docs/rotation.json（只含名称/日期，无真值），算 due = last_rotated + interval_days。
+# 到期或 14 天内到期 → 开/更新一个 issue（每周一跑，幂等：同一标题不重复开）。
+# 不改任何 secret，不碰生产。
+on:
+  schedule:
+    - cron: '0 1 * * 1'   # 每周一 01:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: rotation-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 计算到期项
+        id: calc
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/due.md
+          import json, datetime
+
+          reg = json.load(open('docs/rotation.json', encoding='utf-8'))
+          warn = int(reg.get('warn_days', 14))
+          today = datetime.date.today()
+          rows = []
+          for e in reg['entries']:
+              last = datetime.date.fromisoformat(e['last_rotated'])
+              due = last + datetime.timedelta(days=int(e['interval_days']))
+              left = (due - today).days
+              if left <= warn:
+                  status = '**已过期 %d 天**' % (-left) if left < 0 else ('%d 天内到期' % left if left >= 0 else '')
+                  rows.append((due, e['scope'], e['name'], e['method'], status, e.get('priority', '')))
+          rows.sort()
+          if not rows:
+              print('无到期项。')
+          else:
+              print('| 到期日 | 范围 | Secret | 处理方式 | 状态 |')
+              print('|---|---|---|---|---|')
+              for due, scope, name, method, status, prio in rows:
+                  flag = ' ⚠️high' if prio == 'high' else ''
+                  print('| %s | %s | `%s`%s | %s | %s |' % (due, scope, name, flag, method, status))
+          PY
+          # 空文件兜底
+          [ -s /tmp/due.md ] || echo '无到期项。' > /tmp/due.md
+          if grep -q '无到期项' /tmp/due.md; then
+            echo "due=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/due.md
+
+      - name: 开/更新提醒 issue
+        if: steps.calc.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TITLE='chore(secrets): 轮换到期提醒'
+          BODY="$(printf '自动检查（docs/rotation.json）。到期项：\n\n%s\n\n处理方式见 docs/rotation.md；轮换完更新台账 last_rotated 后本 issue 可关。\n' "$(cat /tmp/due.md)")"
+          NUM="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE in:title" --json number,title \
+                 --jq '.[] | select(.title=="'"$TITLE"'") | .number' | head -1)"
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+            echo "updated issue #$NUM"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
