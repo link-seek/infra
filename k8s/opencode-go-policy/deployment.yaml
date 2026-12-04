@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode-go-policy
+  namespace: opencode-go-policy
+  labels:
+    app: opencode-go-policy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opencode-go-policy
+  template:
+    metadata:
+      labels:
+        app: opencode-go-policy
+    spec:
+      hostNetwork: true
+      nodeSelector:
+        kubernetes.io/hostname: vm-proxy
+      tolerations:
+        - effect: NoSchedule
+          key: dedicated
+          operator: Equal
+          value: edge
+      containers:
+        - name: proxy
+          image: ghcr.io/link-seek/opencode-go-policy@sha256:84ff47d2c5a4c403de82b8d6d0c3f785dc01687fe4e2cda631c8064faa2aeee6
+          ports:
+            - name: http
+              containerPort: 14002
+          env:
+            - name: LISTEN
+              value: "0.0.0.0:14002"
+            - name: UPSTREAM_BASE
+              value: "https://opencode.ai/zen/go/v1"
+            - name: RULES_FILE
+              value: /app/rules.json
+            - name: RULES_URL
+              value: "https://pub-d34014c070294990b0822c30aeca4dea.r2.dev/rules.json"
+            - name: MODELS_FILE
+              value: /app/models.json
+            - name: MODELS_DENIED_FILE
+              value: /app/models-denied.json
+            - name: MAX_BODY_BYTES
+              value: "20971520"
+          readinessProbe:
+            httpGet:
+              path: /health/liveliness
+              port: 14002
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/liveliness
+              port: 14002
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

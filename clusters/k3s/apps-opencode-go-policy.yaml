@@ -1,0 +1,13 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: opencode-go-policy
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./k8s/opencode-go-policy
+  prune: true
+  sourceRef:
+    kind: OCIRepository
+    name: docker-images
+  wait: false
