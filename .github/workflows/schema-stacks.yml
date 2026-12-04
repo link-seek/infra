@@ -42,6 +42,13 @@ jobs:
                   "manifest": True,
                   "env_example_keys": (),
               },
+              "stacks/opendesign-gateway": {
+                  "project": "opendesign-gateway",
+                  "volumes": {"tailscale-state": None},
+                  "networks": {},
+                  "manifest": True,
+                  "env_example_keys": (),
+              },
               "stacks/opencode/hw21": {
                   "project": "opencode-prod",
                   "volumes": {"prod-data": None, "prod-work": None, "tailscale-state": None},
