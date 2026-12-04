@@ -29,6 +29,7 @@ jobs:
           SK: ${{ secrets.PROD_HCLOUD_SK }}
           SMTP: ${{ secrets.PROD_SMTP_PASS }}
           KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OD: ${{ secrets.OPENDESIGN_KEY }}
         run: |
           set -euo pipefail
           [ -n "${GH:-}" ] || { echo "FAIL: secret PROD_GH_TOKEN (ENV_GH_TOKEN) 为空/缺失"; exit 1; }
@@ -37,6 +38,7 @@ jobs:
           [ -n "${SK:-}" ] || { echo "FAIL: secret PROD_HCLOUD_SK (ENV_HCLOUD_SK) 为空/缺失"; exit 1; }
           [ -n "${SMTP:-}" ] || { echo "FAIL: secret PROD_SMTP_PASS (ENV_SMTP_PASS) 为空/缺失"; exit 1; }
           [ -n "${KEY:-}" ] || { echo "FAIL: secret OPENCODE_API_KEY (ENV_LITELLM_API_KEY) 为空/缺失"; exit 1; }
+          [ -n "${OD:-}" ] || { echo "FAIL: secret OPENDESIGN_KEY (ENV_COROUTER_API_KEY) 为空/缺失"; exit 1; }
           echo "OK: PROD_* + OPENCODE_API_KEY present"
   deploy:
     needs: check-secrets
@@ -61,3 +63,4 @@ jobs:
       ENV_HCLOUD_AK: ${{ secrets.PROD_HCLOUD_AK }}
       ENV_HCLOUD_SK: ${{ secrets.PROD_HCLOUD_SK }}
       ENV_SMTP_PASS: ${{ secrets.PROD_SMTP_PASS }}
+      ENV_COROUTER_API_KEY: ${{ secrets.OPENDESIGN_KEY }}
