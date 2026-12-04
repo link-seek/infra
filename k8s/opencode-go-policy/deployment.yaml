@@ -27,7 +27,7 @@ spec:
           value: edge
       containers:
         - name: proxy
-          image: ghcr.io/link-seek/opencode-go-policy@sha256:84ff47d2c5a4c403de82b8d6d0c3f785dc01687fe4e2cda631c8064faa2aeee6
+          image: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-go-policy@sha256:84ff47d2c5a4c403de82b8d6d0c3f785dc01687fe4e2cda631c8064faa2aeee6
           ports:
             - name: http
               containerPort: 14002
