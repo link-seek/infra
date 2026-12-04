@@ -11,4 +11,4 @@ spec:
   interval: 5m0s
   url: oci://swr.cn-north-9.myhuaweicloud.com/link-seek/docker-images-manifests
   ref:
-    digest: sha256:4f28b0afedcd26f57ee40f162d778d8f686adee2af4f2776410ae104743818ab
+    digest: sha256:048b8cda7e86a980511d029ccd1fbb226d7180c293e3ef5335cebc8b52ee064a
