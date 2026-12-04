@@ -9,5 +9,5 @@ spec:
   prune: true
   sourceRef:
     kind: OCIRepository
-    name: docker-images
+    name: flux-system
   wait: false
