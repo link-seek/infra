@@ -11,7 +11,7 @@ on:
         required: true
         type: choice
         default: history
-        options: [history, values, fix-env, rollback]
+        options: [history, values, fix-env, patch-image, rollback]
       release:
         description: "Helm release 名（deployment 注解 meta.helm.sh/release-name）"
         required: true
@@ -90,6 +90,14 @@ jobs:
           print('image:', json.dumps(d.get('image'), sort_keys=True))
           print('env COROUTER:', [e for e in (d.get('env') or []) if e.get('name')=='COROUTER_API_KEY'])
           PY
+
+      - name: patch HelmRelease image to the Git digest
+        if: inputs.action == 'patch-image'
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          kubectl -n flux-system patch helmrelease opencode-xieyucheng --type=merge -p '{"spec":{"values":{"image":{"repository":"swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-tools","digest":"sha256:2c5947b793de2b8adbfa476462c892a2d84f8b3d0077f648c00e794ebe556e7f"}}}}'
+          kubectl -n flux-system get helmrelease opencode-xieyucheng -o jsonpath='{.spec.values.image}{"\n"}'
 
       - name: helm rollback
         if: inputs.action == 'rollback'
