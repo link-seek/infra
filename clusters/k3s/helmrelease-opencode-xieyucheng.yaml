@@ -25,7 +25,7 @@ spec:
     appLabel: opencode
     image:
       repository: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-tools
-      digest: sha256:ae9658c3acb96d2ad6f1ebcea49230fa10ccf0918debb9a6e3a115a6e6569c6a
+      digest: sha256:2c5947b793de2b8adbfa476462c892a2d84f8b3d0077f648c00e794ebe556e7f
     # 静态 CLI 与主镜像分开发版（tools 线；chart 0.2.4 起支持）。
     tools:
       enabled: true
