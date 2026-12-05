@@ -1,6 +1,6 @@
 # ADR 0001: 东京出口启用 BBR（缓解中国↔OCI 东京跨境吞吐）
 
-- 状态: Proposed
+- 状态: Accepted（2026-12-05 已在 vm-proxy 启用并验证）
 - 日期: 2026-12-05
 - 相关: #1037（跨境吞吐）、#1038 / #1011（探针误报）、PR #1039（探针改 HEAD）
 
@@ -37,5 +37,16 @@
 - **观测**：`ss -ti`（cwnd/delivery_rate）、`scripts/egress-bench.sh`、`nstat TcpRetransSegs`。
 - **节奏**：先在 `vm-proxy` 单点开启、观察一周，再推广到其它出口。
 
+## 验证（2026-12-05，已在 vm-proxy 启用 BBR + fq）
+| 指标 | 启用前 | 启用后 |
+|---|---|---|
+| 单流吞吐（154KB） | 10.8–14 KB/s | 33–69 KB/s |
+| 单流耗时 | 11–14s | 2.2–4.7s |
+| 4 路并发 aggregate | ~436 kbps | ~980 kbps |
+| HEAD 延迟 | 1–2s | 0.8–1.2s |
+
+单流约 **3–5×**；`litellm`/`squid` 无回归。
+注：即便开了 BBR，旧整页探针 12 次仍有 1 次 `000`（跨境尾部偶发 stall）→ **探针必须改 HEAD**（#1039）。
+
 ## 备注
-本 ADR 只记录决策与数据；实际启用另开 PR 走 review，合并前不生效。
+已按本 ADR 于 2026-12-05 在 `vm-proxy` 启用并持久化（`/etc/modules-load.d/bbr.conf` + `/etc/sysctl.d/99-bbr.conf`），Codify 于 `feat/edge-bbr-enable`（脚本 `scripts/enable-egress-bbr.sh` + runbook §5）。
