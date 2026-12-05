@@ -54,6 +54,18 @@ jobs:
           PY
           python3 /tmp/decode.py
 
+      - name: HelmRelease + Kustomization status
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          echo "=== helmrelease ==="
+          kubectl -n flux-system get helmrelease opencode-xieyucheng -o yaml 2>&1 | head -100 || true
+          echo "=== kustomization status ==="
+          kubectl -n flux-system get kustomization flux-system -o jsonpath='{.status}' 2>&1 | head -c 2000 || true
+          echo
+          echo "=== helm secrets list ==="
+          kubectl -n opencode-xieyucheng get secrets -l owner=helm 2>&1 | head -20 || true
+
       - name: Current deployment image + COROUTER env source
         run: |
           set -uo pipefail
