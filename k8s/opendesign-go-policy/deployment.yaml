@@ -26,7 +26,7 @@ spec:
           value: edge
       containers:
         - name: proxy
-          image: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-go-policy@sha256:20bdf545e29e0c40b91fc20071e5693e5a248f957c1bb4a1b9ef5c1059370c66
+          image: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-go-policy@sha256:f7aca863f48b3e60e3fa8352a24c9dcec57cc4916a28c56853b7cfb27bccc652
           ports:
             - name: http
               containerPort: 14003
