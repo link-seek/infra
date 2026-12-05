@@ -55,7 +55,7 @@ spec:
     - name: COGNEE_DEBUG
       value: "1"
     - name: LITELLM_BASE_URL
-      value: http://opencode-go-policy.opencode-go-policy.svc.cluster.local:14002
+      value: http://litellm-gateway.litellm.svc.cluster.local:4000
     - name: SSH_TARGETS
       value: mesh-hw-21 mesh-hw-41
     - name: SMTP_HOST
