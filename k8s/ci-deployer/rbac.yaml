@@ -60,10 +60,6 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: [get, list, watch]
-  # Flux 状态只读（诊断 HelmRelease/Kustomization 为何不收敛）
-  - apiGroups: ["helm.toolkit.fluxcd.io", "kustomize.toolkit.fluxcd.io"]
-    resources: ["helmreleases", "kustomizations"]
-    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -73,6 +69,31 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: ci-deployer
+subjects:
+  - kind: ServiceAccount
+    name: ci-deployer
+    namespace: kube-system
+---
+# 窄口：只允许 CI 修复 flux-system 里卡住的 HelmRelease（patch），不放开其他 Flux 资源。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-deployer-flux-release-patch
+  namespace: flux-system
+rules:
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer-flux-release-patch
+  namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-deployer-flux-release-patch
 subjects:
   - kind: ServiceAccount
     name: ci-deployer
