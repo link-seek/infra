@@ -1,0 +1,65 @@
+name: opencode-helm-recover
+
+# 手动恢复：xieyucheng HelmRelease 卡在 failed（Flux rollback 自身报
+# "failed to wait for object to sync in-cache after patching"）。用 helm CLI 做
+# history / rollback，让 release 回到 deployed，随后 Flux 会继续按 Git 升级。
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "history=只看历史；rollback=回滚到上一个 deployed revision"
+        required: true
+        type: choice
+        default: history
+        options: [history, rollback]
+      release:
+        description: "Helm release 名（deployment 注解 meta.helm.sh/release-name）"
+        required: true
+        default: "opencode-xieyucheng-opencode-xieyucheng"
+      namespace:
+        description: "release 所在 namespace"
+        required: true
+        default: "opencode-xieyucheng"
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - id: net
+        uses: ./.github/actions/runner-net
+        with:
+          ts_api_key: ${{ secrets.TS_API_KEY }}
+          kube_ca_data: ${{ secrets.CI_KUBE_CA }}
+          kube_token: ${{ secrets.CI_KUBE_TOKEN }}
+
+      - name: install helm
+        run: |
+          set -euo pipefail
+          VER=v3.16.4
+          curl -fsSL -o /tmp/helm.tgz "https://get.helm.sh/helm-${VER}-linux-amd64.tar.gz"
+          tar -xzf /tmp/helm.tgz -C /tmp
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm version
+
+      - name: helm history
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          helm history "${{ inputs.release }}" -n "${{ inputs.namespace }}" --max 20 2>&1 || true
+
+      - name: helm rollback
+        if: inputs.action == 'rollback'
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          REV="$(helm history "${{ inputs.release }}" -n "${{ inputs.namespace }}" -o json \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); ds=[r["revision"] for r in d if r.get("status")=="deployed"]; print(max(ds) if ds else "")')"
+          [ -n "$REV" ] || { echo "FAIL: 找不到 deployed revision"; exit 1; }
+          echo "rollback to revision $REV"
+          helm rollback "${{ inputs.release }}" "$REV" -n "${{ inputs.namespace }}" --wait --timeout 10m
+          helm history "${{ inputs.release }}" -n "${{ inputs.namespace }}" --max 5
