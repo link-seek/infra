@@ -11,7 +11,7 @@ on:
         required: true
         type: choice
         default: history
-        options: [history, fix-env, rollback]
+        options: [history, values, fix-env, rollback]
       release:
         description: "Helm release 名（deployment 注解 meta.helm.sh/release-name）"
         required: true
@@ -77,6 +77,19 @@ jobs:
           e=[x for x in d['spec']['template']['spec']['containers'][0]['env'] if x['name']=='COROUTER_API_KEY'][0]
           print('COROUTER_API_KEY:', 'secretKeyRef' if 'valueFrom' in e and 'value' not in e else e)
           "
+
+      - name: helm values (image + env)
+        if: inputs.action == 'values'
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          helm get values "${{ inputs.release }}" -n "${{ inputs.namespace }}" -a -o json > /tmp/values.json 2>/tmp/values.err || { cat /tmp/values.err; exit 1; }
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/values.json'))
+          print('image:', json.dumps(d.get('image'), sort_keys=True))
+          print('env COROUTER:', [e for e in (d.get('env') or []) if e.get('name')=='COROUTER_API_KEY'])
+          PY
 
       - name: helm rollback
         if: inputs.action == 'rollback'
