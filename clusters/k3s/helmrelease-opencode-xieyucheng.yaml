@@ -71,6 +71,8 @@ spec:
       value: http://browserless.opencode-team.svc.cluster.local:3000
     - name: LITELLM_API_KEY
       secretKey: LITELLM_API_KEY
+    - name: COROUTER_API_KEY
+      secretKey: COROUTER_API_KEY
     - name: GH_TOKEN
       secretKey: GH_TOKEN
     - name: OPENCODE_SERVER_PASSWORD
