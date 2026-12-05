@@ -1,0 +1,84 @@
+name: sync-opendesign-key
+
+# OpenDesign Go key 下发（GH org secret -> 生产 Infisical）：
+#   1) runner 不打印 key，只打印 sha256[:12] 指纹；
+#   2) SSH 控制节点跑 scripts/sync_opendesign_key.py（值走 stdin，不落日志/命令行/磁盘）；
+#      Infisical 2 个 opencode 项目（xieyucheng/yingxin）写入 COROUTER_API_KEY；
+#   3) InfisicalSecret 30s 同步 -> reloader 滚动重启 opencode。
+# 默认 dry-run（零变更）；apply=true 才变更。
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "true=实际变更；false=dry-run（默认）"
+        type: boolean
+        default: false
+      node:
+        description: "控制节点（跑 k3s kubectl + Infisical API）"
+        type: choice
+        default: hw41
+        options: [hw41, hw21, hw69]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-opendesign-key
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TS_API_KEY: ${{ secrets.TS_API_KEY }}
+      SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+      OD_KEY: ${{ secrets.OPENDESIGN_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 key 非空（不打印值）
+        run: |
+          set -euo pipefail
+          [ -n "${OD_KEY:-}" ] || { echo "FAIL: org secret OPENDESIGN_KEY 未配"; exit 1; }
+          echo "::add-mask::$OD_KEY"
+          echo "OPENDESIGN_KEY present, sha256[:12]=$(printf '%s' "$OD_KEY" | sha256sum | cut -c1-12)"
+
+      - name: 进 tailnet（现场 mint 临时 key）
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          TSKEY="$(printf '%s' "${TS_API_KEY:-}" | tr -d '\r\n ')"
+          [ -n "$TSKEY" ] || { echo "FAIL: TS_API_KEY 未配"; exit 1; }
+          echo "::add-mask::$TSKEY"
+          MINTED="$(curl -sS -m 30 -X POST -H "Authorization: Bearer $TSKEY" -H 'Content-Type: application/json' \
+            -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["tag:github"]}}},"expirySeconds":3600}' \
+            https://api.tailscale.com/api/v2/tailnet/-/keys | python3 -c 'import json,sys; print(json.load(sys.stdin).get("key",""))')"
+          [ -n "$MINTED" ] || { echo "FAIL: 临时 key mint 失败"; exit 1; }
+          echo "::add-mask::$MINTED"
+          timeout 120 sudo tailscale up --authkey="$MINTED" --hostname="ci-odkey-$GITHUB_RUN_ID" --accept-routes=false --accept-dns=false
+
+      - name: 跑同步脚本（值走 stdin，不落日志）
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_KEY:-}" ] || { echo "FAIL: PROD_SSH_KEY 未配"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/ci_key && chmod 600 ~/.ssh/ci_key
+          case "${{ inputs.node }}" in
+            hw41) H="100.73.182.4";;
+            hw21) H="100.100.246.95";;
+            hw69) H="100.93.119.21";;
+            *) echo "FAIL: 未知节点"; exit 1;;
+          esac
+          SOPT="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/ci_key"
+          ssh $SOPT root@"$H" 'mkdir -p /tmp/odkey && chmod 700 /tmp/odkey'
+          scp $SOPT scripts/sync_opendesign_key.py root@"$H":/tmp/odkey/
+          FLAG=""
+          if [ "${{ inputs.apply }}" = "true" ]; then FLAG="--apply"; fi
+          printf '%s' "$OD_KEY" | ssh $SOPT root@"$H" "python3 /tmp/odkey/sync_opendesign_key.py $FLAG"
+          ssh $SOPT root@"$H" 'rm -rf /tmp/odkey' || true
+          shred -u ~/.ssh/ci_key || true
+
+      - name: 退出 tailnet
+        if: always()
+        run: sudo tailscale logout || true
