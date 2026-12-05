@@ -1,7 +1,7 @@
 name: pages-frontend
 
 # cfos 前端 → Cloudflare Pages（纯静态），后端留在容器（VITE_BACKEND_HOST 构建时注入）。
-# 新线独立文件，不碰 deliver-stack/canary/旧栈。版本与后端镜像同源（CFOS_SHA 输入，默认与现跑镜像同 pin）。
+# 新线独立文件。版本与后端镜像同源（CFOS_SHA 输入，默认与现跑镜像同 pin）。
 
 on:
   workflow_dispatch:
