@@ -27,7 +27,7 @@ spec:
           value: edge
       containers:
         - name: proxy
-          image: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-go-policy@sha256:20bdf545e29e0c40b91fc20071e5693e5a248f957c1bb4a1b9ef5c1059370c66
+          image: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-go-policy@sha256:f83a883aa68b0cd73302f8e24f02cb1989807ba5aff0b73bf3a7a75391095eff
           ports:
             - name: http
               containerPort: 14002
@@ -40,8 +40,10 @@ spec:
               value: /app/rules.json
             - name: RULES_URL
               value: "https://pub-d34014c070294990b0822c30aeca4dea.r2.dev/rules.json"
-            - name: SESSION_HEADER
-              value: x-opencode-session
+            - name: MODELS_FILE
+              value: /app/models.json
+            - name: MODELS_DENIED_FILE
+              value: /app/models-denied.json
             - name: MAX_BODY_BYTES
               value: "20971520"
           readinessProbe:
