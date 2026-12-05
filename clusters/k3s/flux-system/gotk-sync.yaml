@@ -21,6 +21,9 @@ spec:
   interval: 10m0s
   path: ./clusters/k3s
   prune: true
+  # 一次性：手动 patch 过的对象（xieyucheng HelmRelease 的 env/digest）造成
+  # server-side apply 字段冲突，强制接管后即可继续 GitOps；修复后移除本行。
+  force: true
   sourceRef:
     kind: OCIRepository
     name: flux-system
