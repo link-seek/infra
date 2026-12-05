@@ -133,3 +133,33 @@ ip -d link show flannel.1 | grep -o 'local [0-9.]* dev [a-z0-9]*'               
 - 所有节点级变更必须走：`k3s-node-config`（apply，server）或 `k3s-edge-repair` / `k3s-join-edge`（agent 重装）。
 - token 轮换**不得**通过改 unit 同步；agent 入簇只应使用短时 bootstrap token（`k3s token create`），**不把 server token 写进 agent unit**。
 
+## 5. 东京出口 BBR（跨境吞吐优化）
+
+> 背景：中国↔OCI 东京跨境 bulk 吞吐实测仅 ~50–200kbps（#1037），cubic 在长肥、丢包敏感链路上不适应。启用 BBR 后单流实测 **3–5×**。决策见 `docs/adr/0001-egress-bbr.md`。
+
+### 启用（幂等，单节点）
+
+```bash
+# 在出口节点（vm-proxy）上以 root 执行
+./scripts/enable-egress-bbr.sh
+```
+
+持久化：`/etc/modules-load.d/bbr.conf`(tcp_bbr) + `/etc/sysctl.d/99-bbr.conf`(fq + bbr)，重启后仍生效。
+
+### 验证
+
+```bash
+sysctl net.ipv4.tcp_congestion_control        # 期望 bbr
+# 在任一 k3s server 上（读 egress-proxy ClusterIP 并测 HEAD/单流/并发）：
+KUBECONFIG=/etc/rancher/k3s/k3s.yaml ./scripts/egress-bench.sh
+```
+
+> 健康探针只用 HEAD（见 PR #1039）；吞吐用 `egress-bench.sh` 单独跟踪，二者分离。
+
+### 回退
+
+```bash
+sysctl -w net.ipv4.tcp_congestion_control=cubic
+rm -f /etc/sysctl.d/99-bbr.conf /etc/modules-load.d/bbr.conf
+```
+
