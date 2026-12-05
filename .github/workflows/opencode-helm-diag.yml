@@ -1,0 +1,70 @@
+name: opencode-helm-diag
+
+# 只读诊断：xieyucheng HelmRelease 为何没有滚动到新 digest。
+# 用 CI deployer 身份读 helm-controller 日志 + Helm release 存储 Secret（导出状态，不打印密钥值）。
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - id: net
+        uses: ./.github/actions/runner-net
+        with:
+          ts_api_key: ${{ secrets.TS_API_KEY }}
+          kube_ca_data: ${{ secrets.CI_KUBE_CA }}
+          kube_token: ${{ secrets.CI_KUBE_TOKEN }}
+
+      - name: helm-controller logs (xieyucheng)
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          kubectl -n flux-system logs deploy/helm-controller --tail=500 2>&1 \
+            | grep -i "opencode-xieyucheng" | tail -80 || true
+
+      - name: Helm release storage (status only)
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          kubectl -n opencode-xieyucheng get secrets -l owner=helm -o json 2>/dev/null > /tmp/helm-secrets.json || true
+          cat > /tmp/decode.py <<'PY'
+          import base64, gzip, json
+          try:
+              d = json.load(open('/tmp/helm-secrets.json'))
+          except Exception as e:
+              print('no helm secrets readable:', e)
+              raise SystemExit(0)
+          for it in d.get('items', []):
+              name = it['metadata']['name']
+              ver = it['metadata'].get('labels', {}).get('version', '?')
+              raw = base64.b64decode(it['data']['release'])
+              try:
+                  rel = json.loads(gzip.decompress(raw))
+              except Exception:
+                  continue
+              info = rel.get('info', {})
+              print('---', name, 'revision=', ver, 'status=', info.get('status'), 'desc=', (info.get('description') or '')[:200])
+              print('    chart=', rel.get('chart', {}).get('metadata', {}).get('version'), 'appVersion=', rel.get('chart', {}).get('metadata', {}).get('appVersion'))
+          PY
+          python3 /tmp/decode.py
+
+      - name: Current deployment image + COROUTER env source
+        run: |
+          set -uo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          kubectl -n opencode-xieyucheng get deploy opencode -o json 2>/dev/null > /tmp/deploy.json || true
+          cat > /tmp/check.py <<'PY'
+          import json
+          d = json.load(open('/tmp/deploy.json'))
+          print('image:', d['spec']['template']['spec']['containers'][0]['image'])
+          for e in d['spec']['template']['spec']['containers'][0]['env']:
+              if e['name'] == 'COROUTER_API_KEY':
+                  print('COROUTER_API_KEY source:', 'secretKeyRef' if 'valueFrom' in e else 'literal')
+          PY
+          python3 /tmp/check.py
