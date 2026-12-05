@@ -1,0 +1,13 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: opendesign-go-policy
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./k8s/opendesign-go-policy
+  prune: true
+  sourceRef:
+    kind: OCIRepository
+    name: flux-system
+  wait: false
