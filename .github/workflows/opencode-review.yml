@@ -47,7 +47,7 @@ jobs:
                must NOT enter this repo; it belongs in link-seek/docker-images bake. Compose pins must
                be digests (@sha256:), never :latest. New shell logic that duplicates bake-side behavior is a violation.
             2. Secrets: no plaintext secrets or real-looking keys/tokens anywhere; secrets only via ${VAR} references.
-               ENV values must come from org secrets through the deliver-stack wiring, never literals.
+               ENV values must come from Infisical/org secrets, never literals.
             3. Hard bugs only: null/empty dereference, silently swallowed errors (set -e gaps, `|| true`
                hiding real failures), wrong conditionals, race conditions, unquoted shell variables that break
                on spaces, jq/yaml parsing that fails on valid input.

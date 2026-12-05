@@ -3,7 +3,7 @@ accept:
   - K3S 集群本身：部署、节点 join/quit、etcd 备份恢复、版本升级
   - Tailscale 网络：tailnet、ACL、tunnel、DNS、诊断
   - 节点层：OS/cgroup、备份演练、操作面脚本
-  - 发版流水线：deliver-*/promote-*/preflight/schema/secret-hygiene（送 infra 自己的东西）
+  - 校验门：kubeconform/secret-hygiene/contract-check（部署由 Flux 对账）
 reject:
   - K3S 之上的每个 pod，以及 pod 里的一切应用和业务逻辑：回各自应用仓（镜像问题去 docker-images）
   - 应用发版（镜像 bake/打 tag/发版本）：去 docker-images（infra 只管基建自身发版、摆场与 deliver 执行）
