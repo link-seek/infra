@@ -11,7 +11,7 @@ on:
         required: true
         type: choice
         default: history
-        options: [history, rollback]
+        options: [history, fix-env, rollback]
       release:
         description: "Helm release 名（deployment 注解 meta.helm.sh/release-name）"
         required: true
@@ -51,6 +51,32 @@ jobs:
           set -uo pipefail
           export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
           helm history "${{ inputs.release }}" -n "${{ inputs.namespace }}" --max 20 2>&1 || true
+
+      - name: fix duplicate env value/valueFrom
+        if: inputs.action == 'fix-env'
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${{ steps.net.outputs.kubeconfig }}"
+          NS="${{ inputs.namespace }}"
+          kubectl -n "$NS" get deploy opencode -o json > /tmp/deploy.json
+          python3 - <<'PY' > /tmp/patch.json
+          import json
+          d = json.load(open('/tmp/deploy.json'))
+          env = d['spec']['template']['spec']['containers'][0]['env']
+          idx = next(i for i,e in enumerate(env) if e['name'] == 'COROUTER_API_KEY')
+          patch = [{"op": "replace", "path": f"/spec/template/spec/containers/0/env/{idx}",
+                    "value": {"name": "COROUTER_API_KEY",
+                              "valueFrom": {"secretKeyRef": {"name": f"{d['metadata']['namespace']}-env",
+                                                              "key": "COROUTER_API_KEY"}}}}]
+          print(json.dumps(patch))
+          PY
+          kubectl -n "$NS" patch deploy opencode --type=json --patch-file /tmp/patch.json
+          kubectl -n "$NS" get deploy opencode -o json | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          e=[x for x in d['spec']['template']['spec']['containers'][0]['env'] if x['name']=='COROUTER_API_KEY'][0]
+          print('COROUTER_API_KEY:', 'secretKeyRef' if 'valueFrom' in e and 'value' not in e else e)
+          "
 
       - name: helm rollback
         if: inputs.action == 'rollback'
