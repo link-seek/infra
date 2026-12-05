@@ -3,8 +3,6 @@ kind: HelmRelease
 metadata:
   name: opencode-xieyucheng
   namespace: flux-system
-  annotations:
-    infra.link-seek/force-reconcile: "2026-12-05T02:45Z"
 spec:
   interval: 5m0s
   chartRef:
@@ -13,6 +11,8 @@ spec:
     namespace: flux-system
   targetNamespace: opencode-xieyucheng
   storageNamespace: opencode-xieyucheng
+  # 新镜像首次 rollout（tools init + SWR pull）可能超过默认 5m；放宽并允许自动回滚上次失败 release。
+  timeout: 10m
   install:
     createNamespace: false
     remediation:
@@ -21,6 +21,7 @@ spec:
     cleanupOnFail: true
     remediation:
       retries: 3
+      remediateLastFailure: true
   values:
     namespace: opencode-xieyucheng
     appName: opencode
