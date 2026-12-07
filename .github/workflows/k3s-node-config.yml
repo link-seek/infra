@@ -3,7 +3,7 @@ name: k3s-node-config
 # 声明式节点配置（k3s over TS underlay），覆盖全部 5 节点（3 server + 2 edge agent）。
 #   verify（默认）：只读核对 config.yaml/unit 关键项 + flannel.1 运行时（local/dev/mtu）+ public-ip，
 #                   + flannel 数据面（远端路由数/形状、邻居、FDB、TX/tx_dropped、tailscale ip rule）
-#                   + L7 网关可用性（egress-proxy→opencode.ai；并打印集群 DNS ClusterIP 供参考）。
+#                   + L7 网关可用性（egress-proxy→opencode.ai，用 HEAD 只验连通、不下 body；并打印集群 DNS ClusterIP 供参考）。
 #                   unit 关键项改用 `systemctl show -p ExecStart --value` 的“实际解析结果”比对，
 #                   避免旧实现 tr 拼行把「续行符丢失、后续 flag 被 systemd 丢弃」这种漂移掩盖成 NODE-OK。
 #                   任一漂移即 fail；失败自动开/追加 issue（drift 告警闭环，见文件末尾）。
@@ -185,11 +185,14 @@ jobs:
           echo "egress-proxy clusterIP=$EG_SVCIP"
           EG_CODE=000
           # 注意：不要把 `|| echo 000` 放在命令替换里面——ssh 非零退出但已打印 200 时会拼成 "200000"（假漂移）。
+          # 用 HEAD(-I) 只验证“出口能否与 opencode.ai 建 TLS/CONNECT”，不下整页 body：
+          # 探针在华为节点执行、squid 在 OCI 东京，跨境大 body 实测 8-20s（见 #1037），
+          # 整页 GET + 20s 超时会间歇 http=000，把链路抖动误报成出口漂移（#1011 / #1038）。
           if [ -n "$EG_SVCIP" ]; then
-            EG_CODE=$(ssh $SOPT root@$EG_SSH "curl -sS -m 20 -x http://$EG_SVCIP:3128 -o /dev/null -w '%{http_code}' https://opencode.ai" 2>/dev/null) || EG_CODE=000
+            EG_CODE=$(ssh $SOPT root@$EG_SSH "curl -sS -m 30 -I -x http://$EG_SVCIP:3128 -o /dev/null -w '%{http_code}' https://opencode.ai" 2>/dev/null) || EG_CODE=000
             case "$EG_CODE" in [0-9][0-9][0-9]) ;; *) EG_CODE=000 ;; esac
           fi
-          echo "egress squid->opencode.ai http=$EG_CODE (expect 200)"
+          echo "egress squid->opencode.ai http=$EG_CODE (expect 200, HEAD)"
           if [ "$EG_CODE" != "200" ]; then echo "DRIFT-EGRESS squid->opencode.ai http=$EG_CODE"; echo "### L7 egress squid->opencode.ai http=$EG_CODE" >> drift-report.md; FAIL=1; fi
           DNSIP=$(ssh $SOPT root@$EG_SSH "KUBECONFIG=/etc/rancher/k3s/k3s.yaml k3s kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'" 2>/dev/null || true)
           echo "cluster dns ip=$DNSIP"
