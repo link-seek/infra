@@ -18,6 +18,7 @@ spec:
         app: gpt-go-policy
     spec:
       hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       nodeSelector:
         kubernetes.io/hostname: vm-proxy
       tolerations:
