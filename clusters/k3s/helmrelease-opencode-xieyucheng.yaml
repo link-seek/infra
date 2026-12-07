@@ -26,6 +26,8 @@ spec:
     namespace: opencode-xieyucheng
     appName: opencode
     appLabel: opencode
+    # k3s 救生艇 opencode：从 Talos 切回后曾被缩容到 0（#103 跟踪），现按双集群终局重新拉起。
+    replicas: 1
     image:
       repository: swr.cn-north-9.myhuaweicloud.com/link-seek/opencode-tools
       digest: sha256:ae9658c3acb96d2ad6f1ebcea49230fa10ccf0918debb9a6e3a115a6e6569c6a
